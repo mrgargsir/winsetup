@@ -1351,6 +1351,147 @@ function Clear-TempAndUpdateCache {
     Write-Host "[+] Temp files and Update cache cleared." -ForegroundColor Green
 }
 
+# ---------------- SECTION: REGION & LANGUAGE = INDIA / ENGLISH (INDIA) ----------------
+# 👉 Sets Home Location (Region), Formats (date/time/currency), Input+Display language,
+# 👉 System locale (for non-Unicode apps) and Time Zone all to India / English (India).
+# 👉 Not available on Win7/8/8.1 (Set-WinUserLanguageList etc. need Win8.1+/Win10+).
+function Set-RegionLanguageIndia {
+    Write-Host "`n[*] Setting Region = India and Language = English (India)..." -ForegroundColor Cyan
+
+    if ($script:IsWin81OrOlder) {
+        Write-Host "  Skipped - this needs Windows 8.1 or newer. Set it manually via Control Panel > Region." -ForegroundColor Yellow
+        return
+    }
+
+    try {
+        # 👉 Region (Home Location) = India, GeoID 113
+        Set-WinHomeLocation -GeoId 113 -ErrorAction Stop
+        Write-Host "  Home location (Region) set to India." -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Could not set home location: $($_.Exception.Message)" -ForegroundColor Yellow }
+
+    try {
+        # 👉 Formats (dates/time/currency/numbers) = English (India)
+        Set-Culture en-IN -ErrorAction Stop
+        Write-Host "  Formats (date/time/currency) set to English (India)." -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Could not set formats/culture: $($_.Exception.Message)" -ForegroundColor Yellow }
+
+    try {
+        # 👉 Input/Display language = English (India), added as primary while keeping
+        # 👉 any other languages/keyboards already installed (so we don't wipe out e.g. Hindi)
+        $existingList = Get-WinUserLanguageList -ErrorAction Stop
+        $languageList = New-WinUserLanguageList -Language "en-IN"
+        foreach ($lang in $existingList) {
+            if ($lang.LanguageTag -ne "en-IN") { $languageList.Add($lang) }
+        }
+        Set-WinUserLanguageList -LanguageList $languageList -Force -ErrorAction Stop
+        Write-Host "  Input/display language set to English (India)." -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Could not set language list: $($_.Exception.Message)" -ForegroundColor Yellow }
+
+    try {
+        # 👉 System locale (used by legacy non-Unicode apps) = English (India) - needs a restart to fully apply
+        Set-WinSystemLocale -SystemLocale en-IN -ErrorAction Stop
+        Write-Host "  System locale set to English (India) (takes effect after restart)." -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Could not set system locale: $($_.Exception.Message)" -ForegroundColor Yellow }
+
+    try {
+        # 👉 Time zone = India Standard Time
+        Set-TimeZone -Id "India Standard Time" -ErrorAction Stop
+        Write-Host "  Time zone set to India Standard Time." -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Could not set time zone: $($_.Exception.Message)" -ForegroundColor Yellow }
+
+    Write-Host "[+] Region/Language set to India / English (India). Sign out and back in (or restart) for it to apply everywhere." -ForegroundColor Green
+}
+
+# ---------------- SECTION: DEEP JUNK CLEANUP (360 Total Security style) ----------------
+# 👉 Goes beyond Clear-TempAndUpdateCache: browser caches, crash dumps/WER, thumbnail cache,
+# 👉 Delivery Optimization cache, stale logs, DNS cache, and temp files for EVERY user profile.
+function Clear-DeepJunkFiles {
+    Write-Host "`n[*] Running deep junk cleanup (browser caches, crash dumps, thumbnails, logs)..." -ForegroundColor Cyan
+
+    # 👉 Browser caches - Chrome, Edge, Firefox (best run while the browser is closed, but safe either way)
+    $cachePaths = @(
+        "$env:LOCALAPPDATA\Google\Chrome\User Data\Default\Cache*",
+        "$env:LOCALAPPDATA\Google\Chrome\User Data\Default\Code Cache*",
+        "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Default\Cache*",
+        "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Default\Code Cache*"
+    )
+    foreach ($path in $cachePaths) {
+        Write-Host "  Clearing: $path" -ForegroundColor DarkGray
+        Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Get-Item "$env:APPDATA\Mozilla\Firefox\Profiles\*\cache2" -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Host "  Clearing: $($_.FullName)" -ForegroundColor DarkGray
+        Remove-Item -Path "$($_.FullName)\*" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # 👉 Windows Error Reporting queue/archive + crash dumps
+    Remove-Item -Path "$env:ProgramData\Microsoft\Windows\WER\ReportQueue\*" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:ProgramData\Microsoft\Windows\WER\ReportArchive\*" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:LOCALAPPDATA\CrashDumps\*" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:WINDIR\Minidump\*" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:WINDIR\MEMORY.DMP" -Force -ErrorAction SilentlyContinue
+
+    # 👉 Thumbnail + icon cache
+    Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\thumbcache_*.db" -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache_*.db" -Force -ErrorAction SilentlyContinue
+
+    # 👉 Delivery Optimization cache (peer-to-peer Windows Update cache)
+    Remove-Item -Path "$env:WINDIR\SoftwareDistribution\DeliveryOptimization\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+    # 👉 Old CBS/setup log files
+    Remove-Item -Path "$env:WINDIR\Logs\CBS\*.log" -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:WINDIR\Panther\*.log" -Force -ErrorAction SilentlyContinue
+
+    # 👉 DNS resolver cache - stale entries slow down browsing, same as the "network junk" scan in 360-style cleaners
+    Start-Process ipconfig -ArgumentList "/flushdns" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+
+    # 👉 %TEMP% for every user profile on the machine, not just the one running this script
+    Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $userTemp = Join-Path $_.FullName "AppData\Local\Temp"
+        if (Test-Path $userTemp) {
+            Write-Host "  Clearing: $userTemp" -ForegroundColor DarkGray
+            Remove-Item -Path "$userTemp\*" -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-Host "[+] Deep junk cleanup complete." -ForegroundColor Green
+}
+
+# ---------------- SECTION: MEMORY BOOST (360 Total Security "Boost" style) ----------------
+# 👉 Trims the working set of every running process so Windows reclaims idle RAM back to "Available".
+# 👉 Safe: this doesn't kill or touch any process, it just asks Windows to page out unused memory.
+function Optimize-MemoryBoost {
+    Write-Host "`n[*] Boosting available memory (trimming idle app memory usage)..." -ForegroundColor Cyan
+
+    try {
+        Add-Type -Namespace Win32 -Name Native -MemberDefinition '
+            [DllImport("psapi.dll")]
+            public static extern bool EmptyWorkingSet(IntPtr hProcess);
+        ' -ErrorAction Stop
+    }
+    catch {}
+
+    $before = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | ForEach-Object {
+        try { [Win32.Native]::EmptyWorkingSet($_.Handle) | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 500
+    $after = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory
+
+    if ($before -and $after) {
+        $freedMB = [math]::Round(([math]::Max(0, $after - $before)) / 1024, 1)
+        Write-Host "[+] Memory boost complete. Freed approx. $freedMB MB." -ForegroundColor Green
+    }
+    else {
+        Write-Host "[+] Memory boost complete." -ForegroundColor Green
+    }
+}
+
 # ---------------- SECTION 15: UPDATE ALL APPS (REVISED - STABLE-ONLY, DETAILED GUI) ----------------
 function Update-AllApps {
     Write-Host "`n[*] Checking for app updates..." -ForegroundColor Cyan
@@ -1779,6 +1920,9 @@ function Show-MasterMenu {
         "Check Windows Activation Status"                                            = @{ Fn = "Test-WindowsActivation"; Checked = $true }
         "Check MS Office Activation Status"                                          = @{ Fn = "Test-OfficeActivation"; Checked = $true }
         "Clean Temp Files + Windows Update Cache"                                    = @{ Fn = "Clear-TempAndUpdateCache"; Checked = $true }
+        "Set Region = India, Language = English (India)"                            = @{ Fn = "Set-RegionLanguageIndia"; Checked = $true }
+        "Deep Junk Cleanup (browser cache, crash dumps, thumbnails, logs, DNS)"      = @{ Fn = "Clear-DeepJunkFiles"; Checked = $true }
+        "Boost Memory (trim idle app RAM usage)"                                     = @{ Fn = "Optimize-MemoryBoost"; Checked = $true }
         "-- OPTIONAL EXTRAS BELOW --"                                                = @{ Fn = $null; Checked = $false }   # 👉 separator row, not clickable
         "Enable Classic Right-Click Context Menu"                                    = @{ Fn = "Enable-ClassicContextMenu"; Checked = $true }
         "Disable Lock Screen Ads / Tips"                                             = @{ Fn = "Disable-LockScreenAdsAndTips"; Checked = $true }
@@ -1931,3 +2075,165 @@ function Show-MasterMenu {
 Show-MasterMenu
 
 
+
+# SIG # Begin signature block
+# MIIdowYJKoZIhvcNAQcCoIIdlDCCHZACAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB1zFDpYDzBgnjc
+# Q0mrUOkYwFO0zwIIVXbZ+vaoCmr7fKCCA0owggNGMIICLqADAgECAhBtjPBz9YE3
+# vEvSL6JQoHDmMA0GCSqGSIb3DQEBCwUAMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQK
+# DA9NUkdBUkdTSVIgVG9vbHMxEjAQBgNVBAMMCU1SR0FSR1NJUjAeFw0yNjA4MTEw
+# OTA4MjlaFw0zMTA4MTEwOTE4MjlaMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQKDA9N
+# UkdBUkdTSVIgVG9vbHMxEjAQBgNVBAMMCU1SR0FSR1NJUjCCASIwDQYJKoZIhvcN
+# AQEBBQADggEPADCCAQoCggEBANX4w/Ag/3jhcl82Yn3ovncu/YdC3RwsiKQ8dwfU
+# QJpzbOYuP07QDfg5sfrOMuCtuKa2ff53e1v0j8EY99vSVwIFPup9XeX1Sp/ZS1II
+# LrfGnlKftRHNJycHjCiCBiAAdFF0ac1qPX49t3NFfeU/6+QTiuge/LgYaYQRziFV
+# NpOwykDkD4s8dhDYvf+qBxRSIY7lRkv2vR50yqbuuX/w73p245Gda8hjjLDRfAHn
+# bHXA7maY5VrFhxudulvOd0XGxG2uaCTb4faFquaHq+Jxeu0Dn2Sj0x6ABKW3uMVW
+# DxeYBt9A83DzASW0s4ZhgZYF0IFU69xuIoOK8B2baUQknXECAwEAAaNGMEQwDgYD
+# VR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMDMB0GA1UdDgQWBBROay6l
+# yfA9rbdqUHdEwzQ5PgLvETANBgkqhkiG9w0BAQsFAAOCAQEA0PI13lekdOIIxiex
+# fBkLv7SsyysiV2M+20xu0k2JQayfEHD3xymtyOMFAuyftl4SI9DOPhp3/kFaJMmb
+# iRLYhYUIbyR1Sljw5E8y2MsaiOfRAihNKQoItF9YFpMYWs5rzVqNZd5lychGvkmR
+# QI6Ng7YcZt6Bfgan+rk3jiZjLx6OSChAmkE1dob7HnGvPziEQOy0+TDPDicnmdH8
+# OWIRP9nVLKfkY5MnGFpW6erFBaMKiNN2xr2NypgB8fb3m2tMC/dXShciRnr2qv/h
+# bekXzzx/Mz8No05vsEGXGYXOHeAzwR1LOOnOE6qUpGMpVnhuRwlSf3ITnSLYKq28
+# lW/NkDGCGa8wghmrAgEBME8wOzELMAkGA1UEBhMCSU4xGDAWBgNVBAoMD01SR0FS
+# R1NJUiBUb29sczESMBAGA1UEAwwJTVJHQVJHU0lSAhBtjPBz9YE3vEvSL6JQoHDm
+# MA0GCWCGSAFlAwQCAQUAoIG4MBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwG
+# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDAIGU7
+# +rPF2tpf6AXjZfqfEojCmXANtCGWTVJd/+lLzjBMBgorBgEEAYI3AgEMMT4wPKA6
+# gDgAVwBpAG4AZABvAHcAcwAgAFUAdABpAGwAaQB0AHkAIABiAHkAIABtAHIAZwBh
+# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQA70xBg8s7TlorSbY/yD0bEYlw9
+# 6FW/Jlk/b2HI2cvwEAm+IeXbV1gamHJTrQI0V/lRYMMDgS2wiUxsjxLqijBqieGY
+# Lj+EwEJ51SZYtg1ZkPBZN/rv+MjWmerbqq8iw9PrQE85HY3iIhcQKNwq0p5tZC7L
+# oC4ks472bObYJo5DBz+I+i7yiNo0b/OoRIFqLyxWkJBxvlYyWPIiQ+NLZSgb2fe4
+# WehjSj+ExWUIdnDeTrex3+pvJHOn0i+O6nN/iaeZ1m6YAzm869oyQaZCaLi7qyN0
+# aj0DEIisnCXKU8g4mY2rgfjVqotTM3Pp7JexXE4qDIIx2WMLaDm6CMJY5x8loYIX
+# djCCF3IGCisGAQQBgjcDAwExghdiMIIXXgYJKoZIhvcNAQcCoIIXTzCCF0sCAQMx
+# DzANBglghkgBZQMEAgEFADB3BgsqhkiG9w0BCRABBKBoBGYwZAIBAQYJYIZIAYb9
+# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIFK0B7olrJB+Gg2WjSwc8U1fwBE1FL8RxKoj
+# YFFeORclAhACRBrE+uXKydVYXIZlHjjoGA8yMDI2MDkyNjA1MDgyMFqgghM6MIIG
+# 7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsFADBpMQsw
+# CQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERp
+# Z2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIw
+# MjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzELMAkGA1UE
+# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJEaWdpQ2Vy
+# dCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYgMTCCAiIw
+# DQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz/TjGMPh8
+# CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMxt9l3Dm5o
+# CG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkUxDjLJhBI
+# +qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZEeoy/0B8Z
+# m+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEOvZ3fP2Vx
+# IgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn/FnbuTeg
+# coRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolvykE1jive
+# 4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZCZVl6pNU
+# OCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW83vV8d67W
+# owuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjdzi0xlp70
+# W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9icflf55W1z
+# OEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQW
+# BBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQGfHrK4pBW
+# 9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgw
+# gZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
+# Y2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
+# bS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEyNTYyMDI1
+# Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdpY2VydC5j
+# b20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hBMjU2MjAy
+# NUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqG
+# SIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQIENoyKqxr
+# FbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGhz45F4Wt4
+# WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfHhHv1mx9E
+# Vh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA02nXD1nY
+# LI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7KVyF5aQyW
+# P4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jhtKVnd3D0r
+# bHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvKqzpAec9e
+# tE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs0NzU/+xX
+# 7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGRsMNbXmMR
+# EUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJNt68Yfim
+# 6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yWQPT9gzCC
+# BrQwggScoAMCAQICEA3HrFcF/yGZLkBDIgw6SYYwDQYJKoZIhvcNAQELBQAwYjEL
+# MAkGA1UEBhMCVVMxFTATBgNVBAoTDERpZ2lDZXJ0IEluYzEZMBcGA1UECxMQd3d3
+# LmRpZ2ljZXJ0LmNvbTEhMB8GA1UEAxMYRGlnaUNlcnQgVHJ1c3RlZCBSb290IEc0
+# MB4XDTI1MDUwNzAwMDAwMFoXDTM4MDExNDIzNTk1OVowaTELMAkGA1UEBhMCVVMx
+# FzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVz
+# dGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMTCCAiIw
+# DQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALR4MdMKmEFyvjxGwBysddujRmh0
+# tFEXnU2tjQ2UtZmWgyxU7UNqEY81FzJsQqr5G7A6c+Gh/qm8Xi4aPCOo2N8S9SLr
+# C6Kbltqn7SWCWgzbNfiR+2fkHUiljNOqnIVD/gG3SYDEAd4dg2dDGpeZGKe+42DF
+# UF0mR/vtLa4+gKPsYfwEu7EEbkC9+0F2w4QJLVSTEG8yAR2CQWIM1iI5PHg62IVw
+# xKSpO0XaF9DPfNBKS7Zazch8NF5vp7eaZ2CVNxpqumzTCNSOxm+SAWSuIr21Qomb
+# +zzQWKhxKTVVgtmUPAW35xUUFREmDrMxSNlr/NsJyUXzdtFUUt4aS4CEeIY8y9Ia
+# aGBpPNXKFifinT7zL2gdFpBP9qh8SdLnEut/GcalNeJQ55IuwnKCgs+nrpuQNfVm
+# UB5KlCX3ZA4x5HHKS+rqBvKWxdCyQEEGcbLe1b8Aw4wJkhU1JrPsFfxW1gaou30y
+# Z46t4Y9F20HHfIY4/6vHespYMQmUiote8ladjS/nJ0+k6MvqzfpzPDOy5y6gqzti
+# T96Fv/9bH7mQyogxG9QEPHrPV6/7umw052AkyiLA6tQbZl1KhBtTasySkuJDpsZG
+# Kdlsjg4u70EwgWbVRSX1Wd4+zoFpp4Ra+MlKM2baoD6x0VR4RjSpWM8o5a6D8bpf
+# m4CLKczsG7ZrIGNTAgMBAAGjggFdMIIBWTASBgNVHRMBAf8ECDAGAQH/AgEAMB0G
+# A1UdDgQWBBTvb1NK6eQGfHrK4pBW9i/USezLTjAfBgNVHSMEGDAWgBTs1+OC0nFd
+# ZEzfLmc/57qYrhwPTzAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUH
+# AwgwdwYIKwYBBQUHAQEEazBpMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
+# Y2VydC5jb20wQQYIKwYBBQUHMAKGNWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
+# bS9EaWdpQ2VydFRydXN0ZWRSb290RzQuY3J0MEMGA1UdHwQ8MDowOKA2oDSGMmh0
+# dHA6Ly9jcmwzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRSb290RzQuY3Js
+# MCAGA1UdIAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwHATANBgkqhkiG9w0BAQsF
+# AAOCAgEAF877FoAc/gc9EXZxML2+C8i1NKZ/zdCHxYgaMH9Pw5tcBnPw6O6FTGNp
+# oV2V4wzSUGvI9NAzaoQk97frPBtIj+ZLzdp+yXdhOP4hCFATuNT+ReOPK0mCefSG
+# +tXqGpYZ3essBS3q8nL2UwM+NMvEuBd/2vmdYxDCvwzJv2sRUoKEfJ+nN57mQfQX
+# wcAEGCvRR2qKtntujB71WPYAgwPyWLKu6RnaID/B0ba2H3LUiwDRAXx1Neq9ydOa
+# l95CHfmTnM4I+ZI2rVQfjXQA1WSjjf4J2a7jLzWGNqNX+DF0SQzHU0pTi4dBwp9n
+# EC8EAqoxW6q17r0z0noDjs6+BFo+z7bKSBwZXTRNivYuve3L2oiKNqetRHdqfMTC
+# W/NmKLJ9M+MtucVGyOxiDf06VXxyKkOirv6o02OoXN4bFzK0vlNMsvhlqgF2puE6
+# FndlENSmE+9JGYxOGLS/D284NHNboDGcmWXfwXRy4kbu4QFhOm0xJuF2EZAOk5eC
+# khSxZON3rGlHqhpB/8MluDezooIs8CVnrpHMiD2wL40mm53+/j7tFaxYKIqL0Q4s
+# sd8xHZnIn/7GELH3IdvG2XlM9q7WP/UwgOkw/HQtyRN62JK4S1C8uw3PdBunvAZa
+# psiI5YKdvlarEvf8EA+8hcpSM9LHJmyrxaFtoza2zNaQ9k+5t1wwggWNMIIEdaAD
+# AgECAhAOmxiO+dAt5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYT
+# AlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2Vy
+# dC5jb20xJDAiBgNVBAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0y
+# MjA4MDEwMDAwMDBaFw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYD
+# VQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAf
+# BgNVBAMTGERpZ2lDZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEB
+# BQADggIPADCCAgoCggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4Smn
+# PVirdprNrnsbhA3EMB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6f
+# qVcWWVVyr2iTcMKyunWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O
+# 7F5OyJP4IWGbNOsFxl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZ
+# Vu7Ke13jrclPXuU15zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4F
+# fYj1gj4QkXCrVYJBMtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLm
+# qaBn3aQnvKFPObURWBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMre
+# Sx7nDmOu5tTvkpI6nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/ch
+# srIRt7t/8tWMcCxBYKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+U
+# DCEdslQpJYls5Q5SUUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xM
+# dT9j7CFfxCBRa2+xq4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUb
+# AgMBAAGjggE6MIIBNjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFd
+# ZEzfLmc/57qYrhwPTzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAO
+# BgNVHQ8BAf8EBAMCAYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRw
+# Oi8vb2NzcC5kaWdpY2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRz
+# LmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0f
+# BD4wPDA6oDigNoY0aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNz
+# dXJlZElEUm9vdENBLmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEM
+# BQADggEBAHCgv0NcVec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLt
+# pIh3bb0aFPQTSnovLbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouy
+# XtTP0UNEm0Mh65ZyoUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jS
+# TEAZNUZqaVSwuKFWjuyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAc
+# AgPLILCsWKAOQGPFmCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2
+# h5b9W9FcrBjDTZ9ztwGpn1eqXijiuZQxggN8MIIDeAIBATB9MGkxCzAJBgNVBAYT
+# AlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQg
+# VHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTEC
+# EAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUDBAIBBQCggdEwGgYJKoZIhvcNAQkD
+# MQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjA5MjYwNTA4MjBaMCsG
+# CyqGSIb3DQEJEAIMMRwwGjAYMBYEFFHZq9oDSXPYT0JmrKSCSOazacQ5MC8GCSqG
+# SIb3DQEJBDEiBCD2KkunWXJyOtHH+lhqAKzLs7eF9GcFYfcsV49rRWHzGTA3Bgsq
+# hkiG9w0BCRACLzEoMCYwJDAiBCAtoJ2n9BMfn+cttsXm6cllZ1WvBD8ep0LMDSEg
+# 4UHr/DANBgkqhkiG9w0BAQEFAASCAgCbT44QWz8yKjvsa5E4dHrUMddzhqhDaqmb
+# VuBp0MQJT4cfxPUpKo5xq7Vs12BMRz5q4qUquE6VPqIouFI+TR7jFUSUWQoEctrk
+# Fc/hGVg7Rd8YkRrRb3opy3qvCCHLbHq88oujFKbEtrKMCEIg4bK2hHXbWPJ+P55d
+# CbdAgAbjvjwop0wkN3nX91Zf+yX8sEvQ2JyMLbYXo40L5iaYtYUPqU3J8EKz45fl
+# bhoOXp+php5aFHap+W81d/URJKPOWOcE4/alIdf2nn7J30v1FtsIwEvRZKmWba2s
+# iGVyikIRsF+BzVMaLEAdmsmTN8pyx2RNQK4GfB8SXOoC2fQkD5Gno4DwCYmt+iyu
+# nDeaq26e5g78z0Lh1yGMgtFDJK3fB7xI9TIq9fuRCe88LnGRi1cCBku/GfiRH0Br
+# ebTTQV54O54xo0aWitdOssKowtICnFe8wnGFcbTnqvbVguzXWCYv8cbJw0o0Dqfg
+# u4HD5lI03lGdh3NRSv/7yo1SJjXiOhPN7TFuqZlU/snPvi598wVVPcxyI8NZ6x8i
+# Z7lJb3t1orcjh+oMLpQeaiiTenUK9nXAaMRbTZUlQYHaveCeYUUR1T2xozxRQW4H
+# jc7YIhx/5GSwhMV81EmobYagD4NKhFBesIg5V9dR5+gtkrPgsfrXZ8ECD6k6JYDS
+# d5xhy+RmtA==
+# SIG # End signature block

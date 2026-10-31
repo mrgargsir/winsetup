@@ -55,6 +55,67 @@ $script:IsWin7 = ($OSVersion.Major -eq 6 -and $OSVersion.Minor -eq 1)          #
 $script:IsWin81OrOlder = ($OSVersion.Major -lt 10)                                # 👉 covers 7, 8, 8.1
 $script:IsWin11 = ($OSVersion.Major -eq 10 -and $OSVersion.Build -ge 22000)
 
+# 👉 Shows a form modally but auto-closes (as Cancel) after N idle seconds. Title shows a countdown;
+# 👉 any click/key inside the window resets the countdown so it never cuts you off mid-selection.
+function Show-FormWithTimeout {
+    param(
+        [System.Windows.Forms.Form]$Form,
+        [int]$TimeoutSec = 30,
+        [string]$TimeoutResult = 'Cancel'
+    )
+    $Form.TopMost = $true
+    $baseTitle = $Form.Text
+    $state = @{ Left = $TimeoutSec; TimedOut = $false }
+
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 1000
+    $timer.Add_Tick({
+        $state.Left = $state.Left - 1
+        if ($state.Left -le 0) {
+            $state.TimedOut = $true
+            $timer.Stop()
+            $Form.DialogResult = [System.Windows.Forms.DialogResult]$TimeoutResult
+            $Form.Close()
+        }
+        else { $Form.Text = "$baseTitle  (auto-skip in $($state.Left)s)" }
+    }.GetNewClosure())
+
+    $reset = { $state.Left = $TimeoutSec }.GetNewClosure()
+    $Form.Add_Click($reset); $Form.Add_KeyDown($reset)
+    foreach ($c in $Form.Controls) { $c.Add_Click($reset); $c.Add_KeyDown($reset) }
+    $Form.Add_FormClosed({ $timer.Stop(); $timer.Dispose() }.GetNewClosure())
+
+    $timer.Start()
+    $result = $Form.ShowDialog()
+    if ($state.TimedOut) { Write-Host "  No response for ${TimeoutSec}s - auto-skipped, continuing." -ForegroundColor DarkYellow }
+    return $result
+}
+
+# 👉 MessageBox replacement that closes itself. Returns 'Yes' / 'No' / 'OK' (as strings).
+function Show-TimedMessage {
+    param(
+        [string]$Message,
+        [string]$Title = "Info",
+        [ValidateSet('OK', 'YesNo')][string]$Buttons = 'OK',
+        [ValidateSet('Info', 'Question', 'Warning')][string]$Icon = 'Info',
+        [int]$TimeoutSec = 15,
+        [ValidateSet('Yes', 'No')][string]$DefaultOnTimeout = 'No'
+    )
+    $iconCode = @{ Info = 64; Question = 32; Warning = 48 }[$Icon]
+    $btnCode = if ($Buttons -eq 'YesNo') { 4 } else { 0 }
+    $flags = $btnCode + $iconCode + 4096          # 4096 = always on top
+    $note = if ($Buttons -eq 'YesNo') { "`n`n(Auto-selects '$DefaultOnTimeout' in $TimeoutSec s)" } else { "`n`n(Closes automatically in $TimeoutSec s)" }
+
+    $r = (New-Object -ComObject WScript.Shell).Popup($Message + $note, $TimeoutSec, $Title, $flags)
+    if ($r -eq 6) { return 'Yes' }
+    if ($r -eq 7) { return 'No' }
+    if ($r -eq -1) {
+        Write-Host "  No response for ${TimeoutSec}s - auto-continued." -ForegroundColor DarkYellow
+        if ($Buttons -eq 'YesNo') { return $DefaultOnTimeout }
+    }
+    return 'OK'
+}
+
 # 👉 Reusable animated rainbow footer - added to every GUI window for consistent branding
 function Add-RainbowFooter {
     param($Form)
@@ -205,19 +266,38 @@ foreach ($kw in $script:StartupTargetKeywords) {
 # 👉 Flow: 1) primary removal  2) verify  3) alternate method(s)  4) verify again
 # ============================================================
 
+# 👉 Cache: slow Appx/registry queries run ONCE per pass instead of once per target
+function Update-RemovalCache {
+    $script:AppxAll          = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)
+    $script:AppxProv         = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue)
+    $script:UninstallEntries = @(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue)
+}
+
+# 👉 Never wait forever on an external uninstaller
+function Invoke-WithTimeout {
+    param([string]$FilePath, [string]$Arguments, [int]$TimeoutSec = 30)
+    $p = Start-Process $FilePath -ArgumentList $Arguments -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+    if ($p -and -not $p.WaitForExit($TimeoutSec * 1000)) {
+        Write-Host "      timed out after ${TimeoutSec}s - skipped" -ForegroundColor DarkYellow
+        & taskkill /PID $p.Id /T /F 2>$null | Out-Null
+    }
+}
+
+
 # 👉 Verification: returns $true if ANY method-specific trace of the target is still found
 function Test-CatalogTargetPresent {
     param($Target)
+    if ($null -eq $script:AppxAll) { Update-RemovalCache }
+
     if ($Target.Appx) {
         foreach ($p in $Target.Appx) {
-            if (Get-AppxPackage -Name $p -AllUsers -ErrorAction SilentlyContinue) { return $true }
-            if (Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object DisplayName -EQ $p) { return $true }
+            if ($script:AppxAll  | Where-Object { $_.Name -eq $p }) { return $true }
+            if ($script:AppxProv | Where-Object { $_.DisplayName -eq $p }) { return $true }
         }
     }
     if ($Target.Registry) {
-        $installed = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue
         foreach ($p in $Target.Registry) {
-            if ($installed | Where-Object { $_.DisplayName -match [regex]::Escape($p) }) { return $true }
+            if ($script:UninstallEntries | Where-Object { $_.DisplayName -match [regex]::Escape($p) }) { return $true }
         }
     }
     if ($Target.Shortcut) {
@@ -264,22 +344,26 @@ function Test-CatalogTargetPresent {
 # 👉 Round 1: whichever method type the target has (Appx / Registry / Shortcut / Startup)
 function Remove-CatalogTargetPrimary {
     param($Target)
-    if ($Target.Appx) {
+        if ($Target.Appx) {
         foreach ($p in $Target.Appx) {
-            Get-AppxPackage -Name $p -AllUsers -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
-            Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object DisplayName -EQ $p | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
+            $script:AppxAll | Where-Object { $_.Name -eq $p } | ForEach-Object {
+                Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue
+            }
+            $script:AppxProv | Where-Object { $_.DisplayName -eq $p } | ForEach-Object {
+                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
+            }
         }
     }
     if ($Target.Registry) {
-        $installed = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue
+        $installed = $script:UninstallEntries
         foreach ($p in $Target.Registry) {
             foreach ($m in ($installed | Where-Object { $_.DisplayName -match [regex]::Escape($p) })) {
                 Write-Host "  Removing: $($m.DisplayName)" -ForegroundColor DarkGray
                 if ($m.UninstallString -match "msiexec") {
-                    Start-Process msiexec.exe -ArgumentList "/x $($m.PSChildName) /qn /norestart" -Wait -ErrorAction SilentlyContinue
+                    Invoke-WithTimeout msiexec.exe "/x $($m.PSChildName) /qn /norestart" 120
                 }
                 else {
-                    Start-Process cmd.exe -ArgumentList "/c $($m.UninstallString) /quiet /norestart" -Wait -ErrorAction SilentlyContinue
+                    Invoke-WithTimeout cmd.exe "/c $($m.UninstallString) /quiet /norestart" 60
                 }
             }
         }
@@ -352,24 +436,26 @@ function Remove-CatalogTargetPrimary {
 # 👉 Round 2 (only for survivors): per agreed chain Appx -> Registry -> winget, plus a startup-specific fallback
 function Remove-CatalogTargetAlternate {
     param($Target)
-    if ($Target.Appx) {
-        # 👉 Appx removal didn't stick - look for a classic uninstall entry with a matching name instead
-        $installed = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue
-        foreach ($m in ($installed | Where-Object { $_.DisplayName -match [regex]::Escape($Target.Name) })) {
+    if ($Target.Appx -and -not $Target.Registry) {
+        Write-Host "    Skip alternate (Appx not removable, likely system/protected): $($Target.Name)" -ForegroundColor DarkGray
+    }
+
+    if ($Target.Registry) {
+        foreach ($m in ($script:UninstallEntries | Where-Object { $_.DisplayName -match [regex]::Escape($Target.Name) })) {
             Write-Host "    Retry (registry): $($m.DisplayName)" -ForegroundColor Yellow
             if ($m.UninstallString -match "msiexec") {
-                Start-Process msiexec.exe -ArgumentList "/x $($m.PSChildName) /qn /norestart" -Wait -ErrorAction SilentlyContinue
+                Invoke-WithTimeout msiexec.exe "/x $($m.PSChildName) /qn /norestart" 120
             }
             else {
-                Start-Process cmd.exe -ArgumentList "/c $($m.UninstallString) /quiet /norestart" -Wait -ErrorAction SilentlyContinue
+                Invoke-WithTimeout cmd.exe "/c $($m.UninstallString) /quiet /norestart" 60
             }
         }
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "    Retry (winget): $($Target.Name)" -ForegroundColor Yellow
+            Invoke-WithTimeout winget "uninstall --name `"$($Target.Name)`" --exact --source winget --silent --accept-source-agreements --disable-interactivity" 20
+        }
     }
-    if (($Target.Appx -or $Target.Registry) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-        # 👉 Final fallback for anything with an app identity - let winget try by display name
-        Write-Host "    Retry (winget): $($Target.Name)" -ForegroundColor Yellow
-        Start-Process winget -ArgumentList "uninstall --name `"$($Target.Name)`" --silent --accept-source-agreements --disable-interactivity" -Wait -ErrorAction SilentlyContinue -WindowStyle Hidden
-    }
+    
     if ($Target.StartupKeyword) {
         # 👉 Startup items have no Appx/winget identity - kill the live process and re-sweep shortcuts instead
         Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match [regex]::Escape($Target.Name) } | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -413,6 +499,18 @@ function Invoke-CatalogRemoval {
     else {
         Write-Host "  [$Label] All remaining targets cleared on retry." -ForegroundColor Green
     }
+
+        Write-Host "  [$Label] Removing $($targets.Count) known target(s)..." -ForegroundColor DarkGray
+    Update-RemovalCache                                   # <-- ADD
+    foreach ($t in $targets) { Remove-CatalogTargetPrimary -Target $t }
+
+    Update-RemovalCache                                   # <-- ADD (fresh data before verify)
+    $survivors = $targets | Where-Object { Test-CatalogTargetPresent -Target $_ }
+    ...
+    foreach ($t in $survivors) { Remove-CatalogTargetAlternate -Target $t }
+
+    Update-RemovalCache                                   # <-- ADD
+    $stillPresent = $survivors | Where-Object { Test-CatalogTargetPresent -Target $_ }
 }
 
 
@@ -553,7 +651,34 @@ function Remove-OEMBloat {
     Invoke-CatalogRemoval -Categories @("OEM-$matchVendor") -Label "$matchVendor OEM Bloat"
     Write-Host "OEM bloat removal complete for $matchVendor." -ForegroundColor Green
 }
- 
+
+function Set-WindowsUpdatePreferences {
+    Write-Host "`n[*] Turning off Delivery Optimization and 'Get the latest updates as soon as they're available'..." -ForegroundColor Cyan
+
+    if ($script:IsWin81OrOlder) {
+        Write-Host "  Skipped - these settings are Windows 10/11 only." -ForegroundColor Yellow
+        return
+    }
+
+    # 1. Delivery Optimization: 0 = download from Microsoft only (no PC-to-PC sharing or uploading)
+    $doPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"
+    if (-not (Test-Path $doPolicy)) { New-Item -Path $doPolicy -Force | Out-Null }
+    Set-RegValueSafe $doPolicy "DODownloadMode" 0
+
+    $doConfig = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config"
+    if (-not (Test-Path $doConfig)) { New-Item -Path $doConfig -Force | Out-Null }
+    Set-RegValueSafe $doConfig "DODownloadMode" 0
+    Write-Host "  Delivery Optimization: PC-to-PC downloads turned off." -ForegroundColor DarkGray
+
+    # 2. "Get the latest updates as soon as they're available" = Off
+    $uxPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"
+    if (-not (Test-Path $uxPath)) { New-Item -Path $uxPath -Force | Out-Null }
+    Set-RegValueSafe $uxPath "IsContinuousInnovationOptedIn" 0
+    Write-Host "  'Get the latest updates as soon as they're available' turned off." -ForegroundColor DarkGray
+
+    Write-Host "[+] Windows Update preferences applied." -ForegroundColor Green
+}
+
 function Disable-Recall {
     Write-Host "`nDisabling Windows Recall..." -ForegroundColor Cyan
     $build = [System.Environment]::OSVersion.Version.Build
@@ -621,8 +746,8 @@ function Show-InstalledSoftware {
         -not $isHidden
     }
 
-    if (-not $software) { [System.Windows.Forms.MessageBox]::Show("No software found.", "Info") | Out-Null; return }
-    
+    if (-not $software) { Show-TimedMessage -Message "No software found." -Title "Info" -TimeoutSec 8 | Out-Null; return }
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Select Software to Uninstall - @MRGARGSIR"
     $form.Size = New-Object System.Drawing.Size(560, 650)
@@ -668,7 +793,7 @@ function Show-InstalledSoftware {
     $form.Controls.Add($btnCancel); $form.CancelButton = $btnCancel
 
     Add-RainbowFooter -Form $form
-    $result = $form.ShowDialog()
+    $result = Show-FormWithTimeout -Form $form -TimeoutSec 60
     if ($result -ne [System.Windows.Forms.DialogResult]::OK) { Write-Host "Uninstall cancelled by user." -ForegroundColor DarkGray; return }
 
     # 👉 Safely build the checked-names list even if CheckedItems is empty/null
@@ -676,7 +801,7 @@ function Show-InstalledSoftware {
 
     # 👉 Nothing selected - show a message box instead of silently doing nothing, then exit cleanly
     if ($checkedNames.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("No software was selected. Nothing was uninstalled.", "Info") | Out-Null
+        Show-TimedMessage -Message "No software was selected. Nothing was uninstalled." -Title "Info" -TimeoutSec 8 | Out-Null
         Write-Host "No items selected." -ForegroundColor Yellow
         return
     }
@@ -697,7 +822,7 @@ function Show-InstalledSoftware {
         }
         catch { Write-Host "  Failed: $($target.DisplayName) - $($_.Exception.Message)" -ForegroundColor Red }
     }
-    [System.Windows.Forms.MessageBox]::Show("Uninstall process finished. Check console for details.", "Done") | Out-Null
+    Show-TimedMessage -Message "Uninstall process finished. Check console for details." -Title "Done" -TimeoutSec 10 | Out-Null
 }
 
 #---------------- SECTION 2b: BROWSER TWEAKS ----------------
@@ -788,6 +913,74 @@ function Set-BrowserTweaks {
 }
 
 # ---------------- SECTION 3: STARTUP ITEMS ----------------
+# 👉 Fast startup disabler: every location is read ONCE and matched against ALL keywords in one regex
+function Invoke-FastStartupDisable {
+    $keywords = @($script:StartupTargetKeywords | Where-Object { $_ } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
+    # keywords containing ".*" are meant as real regex (e.g. intel.*graphics command center); the rest are literal text
+    $pattern = ($keywords | ForEach-Object { if ($_ -match '\.\*') { $_ } else { [regex]::Escape($_) } }) -join '|'
+    $rx = New-Object System.Text.RegularExpressions.Regex($pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $disabledValue = [byte[]](0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+    $count = 0
+
+    Write-Host "  [Startup Items] Scanning once for $($keywords.Count) unique keyword(s)..." -ForegroundColor DarkGray
+
+    # 1) Run keys - remove matching entries
+    $runPaths = @("HKCU:\Software\Microsoft\Windows\CurrentVersion\Run", "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run", "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")
+    foreach ($path in $runPaths) {
+        if (-not (Test-Path $path)) { continue }
+        foreach ($name in (Get-Item $path).Property) {
+            if ($rx.IsMatch($name)) {
+                Write-Host "  Removing startup entry: $name ($path)" -ForegroundColor DarkGray
+                Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
+                $count++
+            }
+        }
+    }
+
+    # 2) StartupApproved - only touch entries that are still ENABLED (first byte 02/06); already-disabled ones are skipped
+    $approvedBase = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+    foreach ($apath in @("$approvedBase\Run", "$approvedBase\Run32", "$approvedBase\StartupFolder")) {
+        if (-not (Test-Path $apath)) { continue }
+        $props = Get-ItemProperty -Path $apath
+        foreach ($name in (Get-Item $apath).Property) {
+            if (-not $rx.IsMatch($name)) { continue }
+            $val = $props.$name
+            if ($val -and ($val[0] -eq 0x02 -or $val[0] -eq 0x06)) {
+                Write-Host "  Disabling modern startup app: $name" -ForegroundColor DarkGray
+                Set-ItemProperty -Path $apath -Name $name -Value $disabledValue -ErrorAction SilentlyContinue
+                $count++
+            }
+        }
+    }
+
+    # 3) Startup-folder shortcuts
+    $startupFolders = @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+    foreach ($folder in $startupFolders) {
+        if (-not (Test-Path $folder)) { continue }
+        Get-ChildItem $folder -File -ErrorAction SilentlyContinue | Where-Object { $rx.IsMatch($_.BaseName) } | ForEach-Object {
+            if (Test-Path "$approvedBase\StartupFolder") {
+                Set-ItemProperty -Path "$approvedBase\StartupFolder" -Name $_.Name -Value $disabledValue -ErrorAction SilentlyContinue
+            }
+            Write-Host "  Removing startup folder shortcut: $($_.Name)" -ForegroundColor DarkGray
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            $count++
+        }
+    }
+
+    # 4) Scheduled tasks - ONE query (was 69), skipping Windows' own tasks and already-disabled ones
+    if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+        Get-ScheduledTask -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -ne 'Disabled' -and $_.TaskPath -notlike '\Microsoft\Windows\*' -and $rx.IsMatch($_.TaskName) } |
+            ForEach-Object {
+                Write-Host "  Disabling scheduled task: $($_.TaskName)" -ForegroundColor DarkGray
+                Disable-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -ErrorAction SilentlyContinue | Out-Null
+                $count++
+            }
+    }
+
+    Write-Host "  [Startup Items] $count change(s) applied." -ForegroundColor Green
+}
+
 function Disable-StartupItems {
     Write-Host "`n[*] Disabling common startup items..." -ForegroundColor Cyan
 
@@ -807,7 +1000,7 @@ function Disable-StartupItems {
 
     # 👉 ---- PASS 1: auto-disable known keyword matches - now routed through the shared
     # 👉 catalog engine (Category "Startup"): 1. remove, 2. verify, 3. retry, 4. verify again ----
-    Invoke-CatalogRemoval -Categories @("Startup") -Label "Startup Items"
+    Invoke-FastStartupDisable
     Write-Host "[+] Known startup items disabled." -ForegroundColor Green
 
     # 👉 ---- PASS 2: collect remaining startup entries (not whitelisted, not already matched) for manual GUI selection ----
@@ -892,7 +1085,7 @@ function Disable-StartupItems {
     $form.Controls.Add($btnCancel); $form.CancelButton = $btnCancel
 
     Add-RainbowFooter -Form $form
-    $result = $form.ShowDialog()
+    $result = Show-FormWithTimeout -Form $form -TimeoutSec 60
 
     if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
         $checkedNames = $checkList.CheckedItems | ForEach-Object { $_.ToString() }
@@ -1018,8 +1211,8 @@ function Test-MultipleAntivirus {
         Write-Host "  WARNING: Multiple antivirus products detected:" -ForegroundColor Red
         $names | ForEach-Object { Write-Host "    - $_" -ForegroundColor Yellow }
         $msg = "Multiple antivirus products were detected:`n`n" + ($names -join "`n") + "`n`nRunning more than one antivirus can cause conflicts and false positives.`n`nOpen 'Apps & Features' now to uninstall extras?"
-        $result = [System.Windows.Forms.MessageBox]::Show($msg, "Multiple Antivirus Detected", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
-        if ($result -eq [System.Windows.Forms.DialogResult]::Yes) { Start-Process "ms-settings:appsfeatures" }
+        $result = Show-TimedMessage -Message $msg -Title "Multiple Antivirus Detected" -Buttons YesNo -Icon Warning -TimeoutSec 30 -DefaultOnTimeout No
+        if ($result -eq 'Yes') { Start-Process "ms-settings:appsfeatures" } 
     }
     else { Write-Host "  OK - single or no antivirus detected." -ForegroundColor Green }
 }
@@ -1327,18 +1520,43 @@ function Test-OfficeActivation {
 }
 
 # ---------------- SECTION 14: TEMP + UPDATE CACHE CLEANUP ----------------
+# 👉 Deletes everything INSIDE a folder using .NET directly: no prompts, no -Recurse confusion, faster than Remove-Item
+function Clear-FolderContents {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.PSIsContainer) { [System.IO.Directory]::Delete($_.FullName, $true) }
+            else { [System.IO.File]::Delete($_.FullName) }
+        } catch { }   # locked/in-use items are skipped silently
+    }
+}
+
+# 👉 Stop a service but never wait forever
+function Stop-ServiceWithTimeout {
+    param([string]$Name, [int]$TimeoutSec = 15)
+    $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $s -or $s.Status -eq 'Stopped') { return }
+    Stop-Service -Name $Name -Force -NoWait -ErrorAction SilentlyContinue
+    try { $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($TimeoutSec)) }
+    catch { Write-Host "  $Name did not stop in ${TimeoutSec}s - continuing" -ForegroundColor DarkYellow }
+}
+
 function Clear-TempAndUpdateCache {
     Write-Host "`n[*] Cleaning temporary files and Windows Update cache..." -ForegroundColor Cyan
-    $tempPaths = @("$env:TEMP\*", "$env:WINDIR\Temp\*", "$env:WINDIR\Prefetch\*")
-    foreach ($path in $tempPaths) { Write-Host "  Clearing: $path" -ForegroundColor DarkGray; Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue }
-    $services = @("wuauserv", "bits", "cryptsvc")
-    foreach ($svc in $services) { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue }
-    Remove-Item -Path "$env:WINDIR\SoftwareDistribution\Download\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:WINDIR\System32\catroot2\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+    foreach ($folder in @($env:TEMP, "$env:WINDIR\Temp")) {
+        Write-Host "  Clearing: $folder\*" -ForegroundColor DarkGray
+        Clear-FolderContents $folder
+    }
+
+    $services = @("wuauserv", "bits")
+    foreach ($svc in $services) { Stop-ServiceWithTimeout $svc 15 }
+    Clear-FolderContents "$env:WINDIR\SoftwareDistribution\Download"
     foreach ($svc in $services) { Start-Service -Name $svc -ErrorAction SilentlyContinue }
-    # 👉 Clear-RecycleBin cmdlet isn't available on Windows 7 - use COM Shell fallback instead
+
     if (Get-Command Clear-RecycleBin -ErrorAction SilentlyContinue) {
-        Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+        Clear-RecycleBin -Force -Confirm:$false -ErrorAction SilentlyContinue
     }
     else {
         try {
@@ -1420,29 +1638,30 @@ function Clear-DeepJunkFiles {
         "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Default\Cache*",
         "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Default\Code Cache*"
     )
+    # browser caches (patterns like Cache* resolve to folders)
     foreach ($path in $cachePaths) {
         Write-Host "  Clearing: $path" -ForegroundColor DarkGray
-        Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue
+        Get-Item -Path $path -Force -ErrorAction SilentlyContinue | ForEach-Object { Clear-FolderContents $_.FullName }
     }
     Get-Item "$env:APPDATA\Mozilla\Firefox\Profiles\*\cache2" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "  Clearing: $($_.FullName)" -ForegroundColor DarkGray
-        Remove-Item -Path "$($_.FullName)\*" -Recurse -Force -ErrorAction SilentlyContinue
+        Clear-FolderContents $_.FullName
     }
 
     # 👉 Windows Error Reporting queue/archive + crash dumps
-    Remove-Item -Path "$env:ProgramData\Microsoft\Windows\WER\ReportQueue\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:ProgramData\Microsoft\Windows\WER\ReportArchive\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:LOCALAPPDATA\CrashDumps\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:WINDIR\Minidump\*" -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($f in @("$env:ProgramData\Microsoft\Windows\WER\ReportQueue",
+                 "$env:ProgramData\Microsoft\Windows\WER\ReportArchive",
+                 "$env:LOCALAPPDATA\CrashDumps",
+                 "$env:WINDIR\Minidump",
+                 "$env:WINDIR\SoftwareDistribution\DeliveryOptimization")) { Clear-FolderContents $f }
+
     Remove-Item -Path "$env:WINDIR\MEMORY.DMP" -Force -ErrorAction SilentlyContinue
 
     # 👉 Thumbnail + icon cache
     Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\thumbcache_*.db" -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache_*.db" -Force -ErrorAction SilentlyContinue
 
-    # 👉 Delivery Optimization cache (peer-to-peer Windows Update cache)
-    Remove-Item -Path "$env:WINDIR\SoftwareDistribution\DeliveryOptimization\*" -Recurse -Force -ErrorAction SilentlyContinue
-
+    
     # 👉 Old CBS/setup log files
     Remove-Item -Path "$env:WINDIR\Logs\CBS\*.log" -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$env:WINDIR\Panther\*.log" -Force -ErrorAction SilentlyContinue
@@ -1455,7 +1674,7 @@ function Clear-DeepJunkFiles {
         $userTemp = Join-Path $_.FullName "AppData\Local\Temp"
         if (Test-Path $userTemp) {
             Write-Host "  Clearing: $userTemp" -ForegroundColor DarkGray
-            Remove-Item -Path "$userTemp\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Clear-FolderContents $userTemp
         }
     }
 
@@ -1639,7 +1858,7 @@ function Update-AllApps {
 
             Add-RainbowFooter -Form $form   # 👉 branded footer added to this window too
 
-            $result = $form.ShowDialog()
+            $result = Show-FormWithTimeout -Form $form -TimeoutSec 60
 
             if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
                 foreach ($item in $listView.Items) {
@@ -1660,8 +1879,8 @@ function Update-AllApps {
 
     # 👉 Windows Update (OS) stays a separate yes/no prompt - different risk profile than app updates
     if (Get-Module -ListAvailable -Name PSWindowsUpdate) {
-        $osResult = [System.Windows.Forms.MessageBox]::Show("Install available Windows Updates now?", "Windows Update", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-        if ($osResult -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $osResult = Show-TimedMessage -Message "Install available Windows Updates now?" -Title "Windows Update" -Buttons YesNo -Icon Question -TimeoutSec 30 -DefaultOnTimeout No
+        if ($osResult -eq 'Yes') {
             Write-Host "  Running Windows Update..." -ForegroundColor DarkGray
             Import-Module PSWindowsUpdate
             Get-WindowsUpdate -AcceptAll -Install -AutoReboot:$false
@@ -1763,8 +1982,8 @@ function Repair-PrintAndFontCache {
         "$env:WINDIR\System32\FNTCACHE.DAT"
     )
     foreach ($path in $fontCachePaths) {
-        Remove-Item -Path "$path\*" -Force -Recurse -ErrorAction SilentlyContinue
-        Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $path -PathType Container) { Clear-FolderContents $path }
+        elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
     }
     Write-Host "Font cache cleared." -ForegroundColor DarkGray
 
@@ -1919,9 +2138,7 @@ function Show-MasterMenu {
         "Disable Telemetry + Advertising ID"                                         = @{ Fn = "Disable-TelemetryAndAdvertising"; Checked = $true }
         "Check Windows Activation Status"                                            = @{ Fn = "Test-WindowsActivation"; Checked = $true }
         "Check MS Office Activation Status"                                          = @{ Fn = "Test-OfficeActivation"; Checked = $true }
-        "Clean Temp Files + Windows Update Cache"                                    = @{ Fn = "Clear-TempAndUpdateCache"; Checked = $true }
         "Set Region = India, Language = English (India)"                            = @{ Fn = "Set-RegionLanguageIndia"; Checked = $true }
-        "Deep Junk Cleanup (browser cache, crash dumps, thumbnails, logs, DNS)"      = @{ Fn = "Clear-DeepJunkFiles"; Checked = $true }
         "Boost Memory (trim idle app RAM usage)"                                     = @{ Fn = "Optimize-MemoryBoost"; Checked = $true }
         "-- OPTIONAL EXTRAS BELOW --"                                                = @{ Fn = $null; Checked = $false }   # 👉 separator row, not clickable
         "Enable Classic Right-Click Context Menu"                                    = @{ Fn = "Enable-ClassicContextMenu"; Checked = $true }
@@ -1935,14 +2152,17 @@ function Show-MasterMenu {
         "Tune Search Indexer and SysMain"                                            = @{ Fn = "Set-IndexerAndSysMain"; Checked = $true }
         "Optimize Background Services + Notifications + Clipboard"                   = @{ Fn = "Optimize-BackgroundServices"; Checked = $true }
         "Disable Sleep When Plugged In"                                              = @{ Fn = "Set-PowerSleepNever"; Checked = $true }
-        "Uninstall Software (opens selection window)"                                = @{ Fn = "Show-InstalledSoftware"; Checked = $true }
-        "Remove OEM Bloat (Dell/HP/Lenovo)"                                          = @{ Fn = "Remove-OEMBloat"; Checked = $true }
+        "Turn Off Delivery Optimization + 'Get Latest Updates ASAP'"                 = @{ Fn = "Set-WindowsUpdatePreferences"; Checked = $true }
         "Disable Windows Recall"                                                     = @{ Fn = "Disable-Recall"; Checked = $true }
         "Lock Down Per-App Privacy Permissions (location, motion, diagnostics, AI)"  = @{ Fn = "Disable-AppPrivacyPermissions"; Checked = $true }
         "Disable Microsoft Office Telemetry and Feedback"                            = @{ Fn = "Disable-OfficeTelemetry"; Checked = $true }
+        "Clean Temp Files + Windows Update Cache"                                    = @{ Fn = "Clear-TempAndUpdateCache"; Checked = $true }
+        "Deep Junk Cleanup (browser cache, crash dumps, thumbnails, logs, DNS)"      = @{ Fn = "Clear-DeepJunkFiles"; Checked = $true }
+        "Remove OEM Bloat (Dell/HP/Lenovo)"                                          = @{ Fn = "Remove-OEMBloat"; Checked = $true }
         "Check for Multiple Antivirus (warning prompt)"                              = @{ Fn = "Test-MultipleAntivirus"; Checked = $true }
         "Enable Defender + Update Signatures"                                        = @{ Fn = "Enable-DefenderAndUpdate"; Checked = $true }
         "Disable Startup Items (AnyDesk, Bluestacks, Chrome, Spotify, etc.)"         = @{ Fn = "Disable-StartupItems"; Checked = $true }
+        "Uninstall Software (opens selection window)"                                = @{ Fn = "Show-InstalledSoftware"; Checked = $true }
         "Update All Apps (Store + Winget + Windows Update)"                          = @{ Fn = "Update-AllApps"; Checked = $true }
     }
 
@@ -2066,7 +2286,8 @@ function Show-MasterMenu {
     Write-Host " All selected tweaks completed." -ForegroundColor Green
     Write-Host "============================================" -ForegroundColor Green
 
-    [System.Windows.Forms.MessageBox]::Show("All selected tweaks completed. Check the console window for full details.", "Done") | Out-Null
+    #Show-TimedMessage -Message "All selected tweaks completed. Check the console window for full details." -Title "Done" -TimeoutSec 15 | Out-Null
+
 }
 
 # ============================================================
@@ -2075,12 +2296,11 @@ function Show-MasterMenu {
 Show-MasterMenu
 
 
-
 # SIG # Begin signature block
 # MIIdowYJKoZIhvcNAQcCoIIdlDCCHZACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB1zFDpYDzBgnjc
-# Q0mrUOkYwFO0zwIIVXbZ+vaoCmr7fKCCA0owggNGMIICLqADAgECAhBtjPBz9YE3
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBLHOckiuAQCOgc
+# lNuspbmdOBfAp44mhemSz0fhN+K2QKCCA0owggNGMIICLqADAgECAhBtjPBz9YE3
 # vEvSL6JQoHDmMA0GCSqGSIb3DQEBCwUAMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQK
 # DA9NUkdBUkdTSVIgVG9vbHMxEjAQBgNVBAMMCU1SR0FSR1NJUjAeFw0yNjA4MTEw
 # OTA4MjlaFw0zMTA4MTEwOTE4MjlaMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQKDA9N
@@ -2101,19 +2321,19 @@ Show-MasterMenu
 # lW/NkDGCGa8wghmrAgEBME8wOzELMAkGA1UEBhMCSU4xGDAWBgNVBAoMD01SR0FS
 # R1NJUiBUb29sczESMBAGA1UEAwwJTVJHQVJHU0lSAhBtjPBz9YE3vEvSL6JQoHDm
 # MA0GCWCGSAFlAwQCAQUAoIG4MBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwG
-# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDAIGU7
-# +rPF2tpf6AXjZfqfEojCmXANtCGWTVJd/+lLzjBMBgorBgEEAYI3AgEMMT4wPKA6
+# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCA48HaV
+# /57zUOqSoq1RiNe1n4CLbKKyKqIAkYke+Q7aNzBMBgorBgEEAYI3AgEMMT4wPKA6
 # gDgAVwBpAG4AZABvAHcAcwAgAFUAdABpAGwAaQB0AHkAIABiAHkAIABtAHIAZwBh
-# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQA70xBg8s7TlorSbY/yD0bEYlw9
-# 6FW/Jlk/b2HI2cvwEAm+IeXbV1gamHJTrQI0V/lRYMMDgS2wiUxsjxLqijBqieGY
-# Lj+EwEJ51SZYtg1ZkPBZN/rv+MjWmerbqq8iw9PrQE85HY3iIhcQKNwq0p5tZC7L
-# oC4ks472bObYJo5DBz+I+i7yiNo0b/OoRIFqLyxWkJBxvlYyWPIiQ+NLZSgb2fe4
-# WehjSj+ExWUIdnDeTrex3+pvJHOn0i+O6nN/iaeZ1m6YAzm869oyQaZCaLi7qyN0
-# aj0DEIisnCXKU8g4mY2rgfjVqotTM3Pp7JexXE4qDIIx2WMLaDm6CMJY5x8loYIX
+# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQAq+/9ekabZYUhKS9PnlU4x+z7W
+# bXPwH9DD0guzTsVIm3CkYzNGVlBxaK9Fn4pYcKGUu60jBcGL6uFywUel0DDfTg+n
+# yfLTqF6MIP65Lb5mKZLIMKwW5MtCAnloEmMJttPSZqrrtKszKnTXWETvWekbT1t2
+# EDC+UmDKQGZ7OhkEzJ0cOwWp+22JFdVs9Hr6HDl8rgTI49nBDwU27rOYga6wtlA5
+# 8DWJPRvr7sTjNOOmL4B/hPWVuM+h31tsaQ8ggmI5sKGL06jERat7EvMUX7OR6rYw
+# wUNZo7x6QSuGm0Dh6AGFDQ4D8jaQR9Pun1yuNnkYxIl3sbkGmBJVcWyzL1bSoYIX
 # djCCF3IGCisGAQQBgjcDAwExghdiMIIXXgYJKoZIhvcNAQcCoIIXTzCCF0sCAQMx
 # DzANBglghkgBZQMEAgEFADB3BgsqhkiG9w0BCRABBKBoBGYwZAIBAQYJYIZIAYb9
-# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIFK0B7olrJB+Gg2WjSwc8U1fwBE1FL8RxKoj
-# YFFeORclAhACRBrE+uXKydVYXIZlHjjoGA8yMDI2MDkyNjA1MDgyMFqgghM6MIIG
+# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIAqa4lLXsp1uWpRX5blW7s1RxCSPxnpRdKmW
+# GzIOjMmvAhBnhCJE2XOSzaqv/tXn4pMfGA8yMDI2MTAzMTAzMzgxN1qgghM6MIIG
 # 7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsFADBpMQsw
 # CQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERp
 # Z2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIw
@@ -2220,20 +2440,20 @@ Show-MasterMenu
 # AlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQg
 # VHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTEC
 # EAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUDBAIBBQCggdEwGgYJKoZIhvcNAQkD
-# MQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjA5MjYwNTA4MjBaMCsG
+# MQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjEwMzEwMzM4MTdaMCsG
 # CyqGSIb3DQEJEAIMMRwwGjAYMBYEFFHZq9oDSXPYT0JmrKSCSOazacQ5MC8GCSqG
-# SIb3DQEJBDEiBCD2KkunWXJyOtHH+lhqAKzLs7eF9GcFYfcsV49rRWHzGTA3Bgsq
+# SIb3DQEJBDEiBCBCwg2frRJw0SyByrwjTDo6v2cppUS0p93DJ+E9PEz6PjA3Bgsq
 # hkiG9w0BCRACLzEoMCYwJDAiBCAtoJ2n9BMfn+cttsXm6cllZ1WvBD8ep0LMDSEg
-# 4UHr/DANBgkqhkiG9w0BAQEFAASCAgCbT44QWz8yKjvsa5E4dHrUMddzhqhDaqmb
-# VuBp0MQJT4cfxPUpKo5xq7Vs12BMRz5q4qUquE6VPqIouFI+TR7jFUSUWQoEctrk
-# Fc/hGVg7Rd8YkRrRb3opy3qvCCHLbHq88oujFKbEtrKMCEIg4bK2hHXbWPJ+P55d
-# CbdAgAbjvjwop0wkN3nX91Zf+yX8sEvQ2JyMLbYXo40L5iaYtYUPqU3J8EKz45fl
-# bhoOXp+php5aFHap+W81d/URJKPOWOcE4/alIdf2nn7J30v1FtsIwEvRZKmWba2s
-# iGVyikIRsF+BzVMaLEAdmsmTN8pyx2RNQK4GfB8SXOoC2fQkD5Gno4DwCYmt+iyu
-# nDeaq26e5g78z0Lh1yGMgtFDJK3fB7xI9TIq9fuRCe88LnGRi1cCBku/GfiRH0Br
-# ebTTQV54O54xo0aWitdOssKowtICnFe8wnGFcbTnqvbVguzXWCYv8cbJw0o0Dqfg
-# u4HD5lI03lGdh3NRSv/7yo1SJjXiOhPN7TFuqZlU/snPvi598wVVPcxyI8NZ6x8i
-# Z7lJb3t1orcjh+oMLpQeaiiTenUK9nXAaMRbTZUlQYHaveCeYUUR1T2xozxRQW4H
-# jc7YIhx/5GSwhMV81EmobYagD4NKhFBesIg5V9dR5+gtkrPgsfrXZ8ECD6k6JYDS
-# d5xhy+RmtA==
+# 4UHr/DANBgkqhkiG9w0BAQEFAASCAgBmi54qVglQNcPmV8JpH/zXI+6O+xAHR/Am
+# blfTP0PT0QPRKEwLXihg13lhrDKYU0pNOuN15XiXr9JvaTqZvwtCnWUS4F36jh+b
+# 41w4XBENZAzGtlrY5ly9zXIM6s38fud1qqUnq68q5PePzKljVxr8gce7WYlLz8aL
+# PXKtvTj2JTBE/0aoWabxvXSvl3Btg/naoR+EfTxvNtRAB37V96d+Gu0Txj3yjg6x
+# vzD+R+iGU+FJmTKDjGC1MWBBU0M/xIOy+UW1QAvLt9yoCNZi7RPCYUxX8wu/8nbz
+# kwBXFWQvBQNi7vitVbU1XlUxamBvnNKhIAB8Wz/tcK2QPxjS8XR+7dEahX5vS4+6
+# IVDD9HijuXJSnUSjPSOKOSrKZ0XruVFqhUQD17Cn0zzN5EsY0/1GqNioCurXzQWc
+# kkKeFcY5qRR66HQgYUJ6u5/s2SMrG1f2G/AVc8jHQoOPPDHc7aQlSbaG4Rk3T1EU
+# 9OZkaQ3GfgLE5XIjmELOOnoRYevIsQrwjMmkSBJXE5/esc8KxbrKYGlc+oiHFAlX
+# plSEuA1T1atobqJTjyLqva6PcQFITjvBbSVFWc+9noFPplfUesj8zI8ZnEMfIVje
+# Abt/9aF/zKCBBlNoTAE0og4PFRRyCsP+Lgg6k+tZH6IaFlz+YoRUJBO7RiCF0c/r
+# K2YFlcrg4g==
 # SIG # End signature block
