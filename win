@@ -49,6 +49,18 @@ function Set-RegValueSafe($path, $name, $value, $type = "DWord") {
     }
 }
 
+# 👉 helper: like Set-RegValueSafe but creates the key first if it doesn't exist yet
+function Set-RegValueEnsure($path, $name, $value, $type = "DWord") {
+    try {
+        if (-not (Test-Path $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+    }
+    catch {
+        Write-Host "  Skipped '$name' (cannot create key $path)" -ForegroundColor Yellow
+        return
+    }
+    Set-RegValueSafe $path $name $value $type
+}
+
 # 👉 Global OS detection - used throughout the script to skip features that don't exist on older Windows
 $script:OSVersion = [System.Environment]::OSVersion.Version
 $script:IsWin7 = ($OSVersion.Major -eq 6 -and $OSVersion.Minor -eq 1)          # 👉 Windows 7 = 6.1
@@ -56,7 +68,7 @@ $script:IsWin81OrOlder = ($OSVersion.Major -lt 10)                              
 $script:IsWin11 = ($OSVersion.Major -eq 10 -and $OSVersion.Build -ge 22000)
 
 # 👉 Shows a form modally but auto-closes (as Cancel) after N idle seconds. Title shows a countdown;
-# 👉 any click/key inside the window resets the countdown so it never cuts you off mid-selection.
+# 👉 a mouse click anywhere inside the window resets the countdown (keys / hover / scrolling do NOT reset it).
 function Show-FormWithTimeout {
     param(
         [System.Windows.Forms.Form]$Form,
@@ -80,9 +92,20 @@ function Show-FormWithTimeout {
         else { $Form.Text = "$baseTitle  (auto-skip in $($state.Left)s)" }
     }.GetNewClosure())
 
-    $reset = { $state.Left = $TimeoutSec }.GetNewClosure()
-    $Form.Add_Click($reset); $Form.Add_KeyDown($reset)
-    foreach ($c in $Form.Controls) { $c.Add_Click($reset); $c.Add_KeyDown($reset) }
+    # 👉 Reset the countdown ONLY on a mouse click inside the dialog
+    $reset = {
+        $state.Left = $TimeoutSec
+        $Form.Text = "$baseTitle  (auto-skip in $($state.Left)s)"
+    }.GetNewClosure()
+
+    $Form.Add_MouseDown($reset)
+    $stack = New-Object System.Collections.Stack
+    foreach ($c in $Form.Controls) { $stack.Push($c) }
+    while ($stack.Count -gt 0) {
+        $c = $stack.Pop()
+        $c.Add_MouseDown($reset)                      # buttons, lists, labels, footer
+        foreach ($child in $c.Controls) { $stack.Push($child) }
+    }
     $Form.Add_FormClosed({ $timer.Stop(); $timer.Dispose() }.GetNewClosure())
 
     $timer.Start()
@@ -185,10 +208,10 @@ $script:BloatAppxList = @(
     "Microsoft.XboxSpeechToTextOverlay", "Microsoft.YourPhone", "Microsoft.ZuneMusic", "Microsoft.ZuneVideo",
     "Microsoft.GamingApp", "Microsoft.PowerAutomateDesktop", "Microsoft.OutlookForWindows", "Clipchamp.Clipchamp",
     "Microsoft.549981C3F5F10", "MicrosoftTeams", "MSTeams", "Microsoft.Teams",
-    "SpotifyAB.SpotifyMusic", "LinkedInforWindows", "Disney.37853FC22B2CE", "Microsoft.MicrosoftJournal",
+    "SpotifyAB.SpotifyMusic", "*LinkedIn*", "Disney.37853FC22B2CE", "Microsoft.MicrosoftJournal",
     "Microsoft.BingSearch", "Microsoft.WindowsCommunicationsApps", "Microsoft.WindowsWebExperience",
     "Microsoft.Copilot", "MicrosoftCorporationII.MicrosoftFamily", "MicrosoftCorporationII.QuickAssist",
-    "AmazonVideo.PrimeVideo", "Facebook.Facebook", "Twitter.Twitter", "BytedancePte.Ltd.TikTok",
+    "AmazonVideo.PrimeVideo", "*Facebook*", "Twitter.Twitter", "BytedancePte.Ltd.TikTok",
     "5319275A.WhatsAppDesktop", "AD2F1837.HPPrinterControl", "Microsoft.Whiteboard", "Microsoft.Todos",
     "Microsoft.MicrosoftEdge.GameOverlay", "Microsoft.MicrosoftEdge.GameBar", "Amazon.Alexa", "AMZNMobileLLC.Alexa", "AppUp.IntelGraphicsExperience", "Intel.GraphicsControlPanel", "Lenovo.Now", "Lenovo.Voice", "Lenovo.VoiceService", "Lenovo.SmartNoiseCancellation"
 )
@@ -212,7 +235,7 @@ $script:OEMCommonRegistryList = @(
 )
 
 # 👉 ---- Start Menu: stub Appx packages that regenerate tiles + shortcut-name sweep ----
-$script:StartMenuStubAppxList = @("SpotifyAB.SpotifyMusic", "LinkedInforWindows", "Disney.37853FC22B2CE", "Facebook.Facebook", "BytedancePte.Ltd.TikTok", "AmazonVideo.PrimeVideo")
+$script:StartMenuStubAppxList = @("SpotifyAB.SpotifyMusic", "*LinkedIn*", "Disney.37853FC22B2CE", "*Facebook*", "BytedancePte.Ltd.TikTok", "AmazonVideo.PrimeVideo")
 $script:StartMenuShortcutKeywords = @("Teams", "Xbox", "Solitaire", "Disney", "Spotify", "TikTok", "Netflix", "LinkedIn", "Candy Crush", "Prime Video", "Facebook")
 
 # 👉 ---- Startup: auto-disable keywords + never-touch whitelist ----
@@ -291,8 +314,8 @@ function Test-CatalogTargetPresent {
 
     if ($Target.Appx) {
         foreach ($p in $Target.Appx) {
-            if ($script:AppxAll  | Where-Object { $_.Name -eq $p }) { return $true }
-            if ($script:AppxProv | Where-Object { $_.DisplayName -eq $p }) { return $true }
+            if ($script:AppxAll  | Where-Object { $_.Name -like $p }) { return $true }
+            if ($script:AppxProv | Where-Object { $_.DisplayName -like $p }) { return $true }
         }
     }
     if ($Target.Registry) {
@@ -346,10 +369,10 @@ function Remove-CatalogTargetPrimary {
     param($Target)
         if ($Target.Appx) {
         foreach ($p in $Target.Appx) {
-            $script:AppxAll | Where-Object { $_.Name -eq $p } | ForEach-Object {
+            $script:AppxAll | Where-Object { $_.Name -like $p } | ForEach-Object {
                 Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue
             }
-            $script:AppxProv | Where-Object { $_.DisplayName -eq $p } | ForEach-Object {
+            $script:AppxProv | Where-Object { $_.DisplayName -like $p } | ForEach-Object {
                 Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
             }
         }
@@ -607,6 +630,28 @@ function Remove-WindowsBloat {
     Write-Host "[+] Bloatware removal complete." -ForegroundColor Green
 }
 
+# 👉 Best-effort: unpin matching apps from Start via the shell's own "Unpin from Start" verb
+function Remove-StartPinByName {
+    param([string[]]$Names)
+    try {
+        $shell  = New-Object -ComObject Shell.Application
+        $folder = $shell.NameSpace('shell:::{4234d49b-0245-4df3-b780-3893943456e1}')   # "All apps" folder
+        foreach ($item in @($folder.Items())) {
+            foreach ($n in $Names) {
+                if ($n -and $item.Name -like "*$n*") {
+                    $verb = $item.Verbs() | Where-Object { ($_.Name -replace '&', '') -match 'Unpin from Start' } | Select-Object -First 1
+                    if ($verb) {
+                        Write-Host "  Unpinning from Start: $($item.Name)" -ForegroundColor DarkGray
+                        $verb.DoIt()
+                    }
+                    break
+                }
+            }
+        }
+    }
+    catch { }
+}
+
 #---------------- SECTION 1B: START MENU BLOAT ----------------
 function Clear-StartMenuBloat {
     Write-Host "`nClearing leftover Start menu bloat..." -ForegroundColor Cyan
@@ -616,12 +661,13 @@ function Clear-StartMenuBloat {
     # 👉 through the verify/retry engine (1. remove, 2. verify, 3. retry, 4. verify again)
     Invoke-CatalogRemoval -Categories @("StartMenuStub") -Label "Start Menu Stub Apps"
 
-    # 2. Kill Start host processes and clear FULL tile cache, not just start2.bin
+    # 2. Restart the Start host so removed apps' tiles refresh, then unpin leftover bloat pins.
+    # 👉 We NO LONGER delete the Start pin database (*.bin) / StartMenuLayoutCache here: that RESET the pins
+    # 👉 to Windows' default list, which brought LinkedIn (and other promoted pins) straight back.
     Stop-Process -Name StartMenuExperienceHost -Force -ErrorAction SilentlyContinue
     Stop-Process -Name ShellExperienceHost -Force -ErrorAction SilentlyContinue
-    $startDb = "$env:LOCALAPPDATA\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState"
-    Remove-Item "$startDb\*.bin" -Force -ErrorAction SilentlyContinue
-    Remove-Item "$startDb\StartMenuLayoutCache" -Recurse -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3      # let Start come back up before unpinning
+    Remove-StartPinByName -Names $script:StartMenuShortcutKeywords
 
     # 3. Purge stray shortcuts from Start Menu folders (now catalog-driven)
     Invoke-CatalogRemoval -Categories @("StartMenuShortcut") -Label "Start Menu Shortcuts"
@@ -697,7 +743,7 @@ function Disable-Recall {
 function Set-StartMenuTweaks {
     Write-Host "`nApplying Start menu tweaks..." -ForegroundColor Cyan
 
-    if ($scriptIsWin81OrOlder) {
+    if ($script:IsWin81OrOlder) {
         Write-Host "Skipped - modern Start menu layout options don't exist on this Windows version." -ForegroundColor Yellow
         return
     }
@@ -713,6 +759,8 @@ function Set-StartMenuTweaks {
     # 2. Stop tracking recently opened docs/apps (feeds the Recommended section)
     Set-ItemProperty -Path $advPath -Name "Start_TrackDocs" -Value 0 -Type DWord -Force
     Set-ItemProperty -Path $advPath -Name "Start_TrackProgs" -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $advPath -Name "Start_IrisRecommendations" -Value 0 -Type DWord -Force   # 👉 tips / app promotions in Start
+    Set-ItemProperty -Path $advPath -Name "Start_AccountNotifications" -Value 0 -Type DWord -Force  # 👉 account-related nag notifications
 
     # 3. Hide Recommended section entirely (Windows 11 23H2/24H2 policy key)
     $policyPath = "HKCU:\Software\Policies\Microsoft\Windows\Explorer"
@@ -734,7 +782,7 @@ function Show-InstalledSoftware {
     $software = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.UninstallString } | Select-Object DisplayName, UninstallString, PSChildName | Sort-Object DisplayName -Unique
 
     # 👉 Always-hidden keywords - these never appear in the uninstall picker
-    $hiddenKeywords = @("application verifier", "autocad", "autodesk", "bentley", "staad", "icecap", "java", "microsoft", "pdf24", "security update for microsoft", "vlc", "windows sdk", "windows driver package", "windows driver framework", "c++ redistributable", "visual c++", "visual studio", "anydesk", "connection client", "diagnosticsHub_CollectionService", "intelli", "intel", "nvidia", "amd", "amd64", "rustdesk", "scan to", "winrar", "workflow manager", "google chrome", "windows app runtime" )
+    $hiddenKeywords = @("application verifier", "autocad", "autodesk", "bentley", "staad", "icecap", "java", "microsoft", "pdf24", "security update for microsoft", "vlc", "windows sdk", "windows driver package", "windows driver framework", "c++ redistributable", "visual c++", "visual studio", "anydesk", "connection client", "diagnosticsHub_CollectionService", "intelli", "intel", "nvidia", "amd", "amd64", "rustdesk", "scan to", "winrar", "workflow manager", "google chrome", "windows app runtime", "mrgargsir", "hewp", "google earth", "ultraviewer" )
 
     # 👉 Filter out any DisplayName containing a hidden keyword (case-insensitive)
     $software = $software | Where-Object {
@@ -1358,7 +1406,6 @@ function Disable-AppPrivacyPermissions {
     if (-not (Test-Path $appPrivacyPath)) { New-Item -Path $appPrivacyPath -Force | Out-Null }
 
     # 👉 All of these use Microsoft's standard AppPrivacy convention: 0 = user in control, 1 = force allow, 2 = force deny
-    Set-RegValueSafe $appPrivacyPath "LetAppsAccessLocation" 2
     Set-RegValueSafe $appPrivacyPath "LetAppsAccessMotion" 2
     Set-RegValueSafe $appPrivacyPath "LetAppsGetDiagnosticInfo" 2
     Set-RegValueSafe $appPrivacyPath "LetAppsAccessGenerativeAI" 2
@@ -1373,17 +1420,9 @@ function Disable-AppPrivacyPermissions {
     if (-not (Test-Path $presenceConsentPath)) { New-Item -Path $presenceConsentPath -Force | Out-Null }
     Set-ItemProperty -Path $presenceConsentPath -Name "Value" -Value "Deny" -Type String -Force
 
-    # 👉 System-wide location kill switch (separate from the per-app policy above)
-    $locationPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors"
-    if (-not (Test-Path $locationPath)) { New-Item -Path $locationPath -Force | Out-Null }
-    Set-RegValueSafe $locationPath "DisableLocation" 1
+    # 👉 Location is intentionally left alone: turning it off breaks auto time-zone, Maps and Weather.
 
-    # 👉 "Allow location override" (lets a signed-in device report a location other than its real one)
-    $locationOverridePath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CPSS\Store\UserLocationOverridePrivacySetting"
-    if (-not (Test-Path $locationOverridePath)) { New-Item -Path $locationOverridePath -Force | Out-Null }
-    Set-ItemProperty -Path $locationOverridePath -Name "Value" -Value 0 -Type DWord -Force
-
-    Write-Host "[+] Per-app privacy permissions locked down (location, motion, diagnostics, generative AI, presence sensing)." -ForegroundColor Green
+    Write-Host "[+] Per-app privacy permissions locked down (motion, diagnostics, generative AI, presence sensing)." -ForegroundColor Green
 }
 
 # ---------------- SECTION 10c: OFFICE TELEMETRY ----------------
@@ -1550,7 +1589,7 @@ function Clear-TempAndUpdateCache {
         Clear-FolderContents $folder
     }
 
-    $services = @("wuauserv", "bits")
+    $services = @("wuauserv")   # 👉 bits removed: it is often busy and only wuauserv must be stopped to clear the cache
     foreach ($svc in $services) { Stop-ServiceWithTimeout $svc 15 }
     Clear-FolderContents "$env:WINDIR\SoftwareDistribution\Download"
     foreach ($svc in $services) { Start-Service -Name $svc -ErrorAction SilentlyContinue }
@@ -1711,13 +1750,27 @@ function Optimize-MemoryBoost {
     }
 }
 
+# 👉 Runs winget with a time limit and returns its output as text (no more silent hangs)
+function Invoke-WingetCapture {
+    param([string]$Arguments, [int]$TimeoutSec = 90)
+    $out = Join-Path $env:TEMP ("winget_" + [guid]::NewGuid().ToString("N") + ".txt")
+    $p = Start-Process winget -ArgumentList $Arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -ErrorAction SilentlyContinue
+    if ($p -and -not $p.WaitForExit($TimeoutSec * 1000)) {
+        Write-Host "  winget timed out after ${TimeoutSec}s - continuing" -ForegroundColor DarkYellow
+        & taskkill /PID $p.Id /T /F 2>$null | Out-Null
+    }
+    $text = if (Test-Path $out) { Get-Content $out -Raw -Encoding UTF8 } else { "" }
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+    return $text
+}
+
 # ---------------- SECTION 15: UPDATE ALL APPS (REVISED - STABLE-ONLY, DETAILED GUI) ----------------
 function Update-AllApps {
     Write-Host "`n[*] Checking for app updates..." -ForegroundColor Cyan
 
     # 👉 Store app scan trigger stays automatic - no per-app choice for Store apps, it's just a background scan flag
     try {
-        Get-CimInstance -Namespace "root\cimv2\mdm\dmmap" -ClassName "MDM_EnterpriseModernAppManagement_AppManagement01" -ErrorAction SilentlyContinue | Invoke-CimMethod -MethodName UpdateScanMethod -ErrorAction SilentlyContinue | Out-Null
+        Get-CimInstance -Namespace "root\cimv2\mdm\dmmap" -ClassName "MDM_EnterpriseModernAppManagement_AppManagement01" -OperationTimeoutSec 15 -ErrorAction SilentlyContinue | Invoke-CimMethod -MethodName UpdateScanMethod -OperationTimeoutSec 15 -ErrorAction SilentlyContinue | Out-Null
     }
     catch { Write-Host "  Store app scan trigger skipped." -ForegroundColor Yellow }
 
@@ -1727,7 +1780,7 @@ function Update-AllApps {
     else {
         Write-Host "  Checking winget for available updates..." -ForegroundColor DarkGray
 
-        $raw = winget upgrade --accept-source-agreements | Out-String
+        $raw = Invoke-WingetCapture "upgrade --accept-source-agreements --disable-interactivity" 90
         $lines = $raw -split "`r?`n" | Where-Object { $_.Trim() -ne "" }
 
         # 👉 Header now captures Name / Id / Version / Available / Source column positions
@@ -1832,6 +1885,7 @@ function Update-AllApps {
                 [void]$item.SubItems.Add($pkg.AvailableVersion)
                 [void]$item.SubItems.Add($pkg.Source)
                 $item.Checked = $true   # 👉 all stable updates pre-checked by default
+                $item.Tag = $pkg.Id     # 👉 exact package id, used to look the package up again after the window closes
                 [void]$listView.Items.Add($item)
             }
 
@@ -1863,10 +1917,11 @@ function Update-AllApps {
             if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
                 foreach ($item in $listView.Items) {
                     if ($item.Checked) {
-                        $pkg = $packages | Where-Object { $_.Name -eq $item.Text } | Select-Object -First 1
+                        $pkg = $packages | Where-Object { $_.Id -eq $item.Tag } | Select-Object -First 1
                         Write-Host "  Updating: $($pkg.Name) ($($pkg.CurrentVersion) -> $($pkg.AvailableVersion))..." -ForegroundColor DarkGray
                         # 👉 --release-channel stable enforces stable-only installs at the winget level as a second safety net, in addition to the pre-filter above
-                        winget upgrade --id $pkg.Id --silent --accept-package-agreements --accept-source-agreements
+                        $src = if ($pkg.Source) { "--source $($pkg.Source)" } else { "" }
+                        Invoke-WithTimeout winget "upgrade --id `"$($pkg.Id)`" --exact $src --silent --disable-interactivity --accept-package-agreements --accept-source-agreements" 600
                     }
                 }
                 Write-Host "[+] Selected app updates complete." -ForegroundColor Green
@@ -1881,9 +1936,23 @@ function Update-AllApps {
     if (Get-Module -ListAvailable -Name PSWindowsUpdate) {
         $osResult = Show-TimedMessage -Message "Install available Windows Updates now?" -Title "Windows Update" -Buttons YesNo -Icon Question -TimeoutSec 30 -DefaultOnTimeout No
         if ($osResult -eq 'Yes') {
-            Write-Host "  Running Windows Update..." -ForegroundColor DarkGray
-            Import-Module PSWindowsUpdate
-            Get-WindowsUpdate -AcceptAll -Install -AutoReboot:$false
+            Write-Host "  Running Windows Update (max 30 min)..." -ForegroundColor DarkGray
+            # 👉 Runs in a background job with -Confirm:$false (no Y/A/N prompt) and a 30-minute limit; drivers + preview updates skipped
+            $job = Start-Job {
+                Import-Module PSWindowsUpdate
+                Get-WindowsUpdate -AcceptAll -Install -IgnoreReboot -NotCategory "Drivers" -NotTitle "Preview" -Confirm:$false
+            }
+            $deadline = (Get-Date).AddMinutes(30)
+            while ($job.State -eq 'Running' -and (Get-Date) -lt $deadline) {
+                Receive-Job $job | Out-Host
+                Start-Sleep -Seconds 3
+            }
+            if ($job.State -eq 'Running') {
+                Write-Host "  Windows Update still running after 30 min - no longer waiting." -ForegroundColor DarkYellow
+                Stop-Job $job
+            }
+            Receive-Job $job | Out-Host
+            Remove-Job $job -Force
         }
         else {
             Write-Host "  Skipped Windows Update." -ForegroundColor DarkGray
@@ -2117,6 +2186,371 @@ function Set-PowerSleepNever {
 
 
 # ============================================================
+# 👉 NEW ADDITIONS (Sections 23-29) - added in the final merge
+# ============================================================
+
+# ---------------- SECTION 23: PHANTOM DEVICES ----------------
+function Remove-PhantomDevices {
+    Write-Host "`n[*] Removing phantom (disconnected) devices..." -ForegroundColor Cyan
+
+    # 👉 'pnputil /remove-device' needs Windows 10 2004 (build 19041) or newer
+    if ($script:OSVersion.Build -lt 19041 -or -not (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue)) {
+        Write-Host "  Needs Windows 10 2004 or newer - skipped." -ForegroundColor Yellow
+        return
+    }
+
+    # 👉 Only classes that Windows simply re-detects when the device is plugged in again.
+    # 👉 Network adapters and Bluetooth are deliberately NOT touched (removing them can lose settings / pairings).
+    $safeClasses = @("USB", "WPD", "DiskDrive", "Volume", "HIDClass", "Mouse", "Keyboard", "Monitor", "Image")
+
+    Write-Host "  Scanning device list (can take a few seconds)..." -ForegroundColor DarkGray
+    $phantoms = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Unknown" -and $_.Class -in $safeClasses })
+    if ($phantoms.Count -eq 0) {
+        Write-Host "  No phantom devices found." -ForegroundColor Green
+        return
+    }
+
+    $removed = 0
+    foreach ($d in $phantoms) {
+        $label = if ($d.FriendlyName) { $d.FriendlyName } else { $d.InstanceId }
+        Write-Host "  Removing: $label [$($d.Class)]" -ForegroundColor DarkGray
+        Invoke-WithTimeout "pnputil.exe" "/remove-device `"$($d.InstanceId)`"" 15
+        $removed++
+    }
+    Write-Host "[+] Phantom device cleanup done ($removed entries processed)." -ForegroundColor Green
+}
+
+# ---------------- SECTION 24: CLICK TO DO + AI SERVICE ----------------
+function Disable-ClickToDoAndAIService {
+    Write-Host "`n[*] Disabling Click to Do and AI service auto-start..." -ForegroundColor Cyan
+
+    # 👉 Both features only exist on Windows 11 22H2+ (build 22621)
+    if ($script:OSVersion.Build -lt 22621) {
+        Write-Host "  Not applicable on this Windows build - skipped." -ForegroundColor DarkGray
+        return
+    }
+
+    # 👉 Click to Do is controlled by a policy (machine-wide) plus a per-user value
+    Set-RegValueEnsure "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI" "DisableClickToDo" 1
+    Set-RegValueEnsure "HKCU:\Software\Microsoft\Windows\CurrentVersion\ClickToDo" "DisableClickToDo" 1
+    Write-Host "  Click to Do disabled." -ForegroundColor DarkGray
+
+    # 👉 Set to Manual (not Disabled) so Windows Update doesn't complain
+    $svc = Get-Service -Name "WSAIFabricSvc" -ErrorAction SilentlyContinue
+    if ($svc) {
+        Set-Service -Name "WSAIFabricSvc" -StartupType Manual -ErrorAction SilentlyContinue
+        Stop-ServiceWithTimeout -Name "WSAIFabricSvc" -TimeoutSec 10
+        Write-Host "  WSAIFabricSvc set to Manual start." -ForegroundColor DarkGray
+    }
+    Write-Host "[+] Click to Do / AI service tweaks done." -ForegroundColor Green
+}
+
+# ---------------- SECTION 25: TASKBAR END TASK + STICKY KEYS ----------------
+function Enable-TaskbarEndTask {
+    Write-Host "`n[*] Enabling 'End Task' in taskbar right-click menu..." -ForegroundColor Cyan
+    if ($script:OSVersion.Build -lt 22621) {
+        Write-Host "  Needs Windows 11 22H2+ - skipped." -ForegroundColor DarkGray
+        return
+    }
+    Set-RegValueEnsure "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings" "TaskbarEndTask" 1
+    Write-Host "[+] End Task enabled (Explorer restart applies it)." -ForegroundColor Green
+}
+
+function Disable-StickyKeysShortcut {
+    Write-Host "`n[*] Disabling Sticky Keys shortcut (5x Shift popup)..." -ForegroundColor Cyan
+    # 👉 'Flags' is a REG_SZ string, not a DWORD. 506 = Sticky Keys feature off, hotkey off, popup off
+    Set-RegValueEnsure "HKCU:\Control Panel\Accessibility\StickyKeys" "Flags" "506" "String"
+    Write-Host "[+] Sticky Keys shortcut disabled (takes effect after next sign-in)." -ForegroundColor Green
+}
+
+# ---------------- SECTION 26: BROWSER EXTRA POLICIES (BRAVE + CHROME + EDGE) ----------------
+function Set-BrowserExtraPolicies {
+    Write-Host "`n[*] Applying extra browser policies (Brave + Chrome + Edge)..." -ForegroundColor Cyan
+
+    # 👉 Brave - only takes effect if Brave is installed/used
+    $brave = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"
+    $braveSettings = [ordered]@{
+        BraveRewardsDisabled    = 1   # 👉 Rewards / BAT ads
+        BraveWalletDisabled     = 1   # 👉 Crypto wallet
+        BraveVPNDisabled        = 1   # 👉 Paid VPN upsell
+        BraveAIChatEnabled      = 0   # 👉 Leo AI chat
+        BraveNewsDisabled       = 1   # 👉 News feed on the new tab page
+        BraveStatsPingEnabled   = 0   # 👉 Usage ping
+        MetricsReportingEnabled = 0
+        BackgroundModeEnabled   = 0   # 👉 don't keep running after window close
+    }
+    foreach ($k in $braveSettings.Keys) { Set-RegValueEnsure $brave $k $braveSettings[$k] }
+    Write-Host "  Brave policies applied." -ForegroundColor DarkGray
+
+    # 👉 Chrome extras not already covered by Set-BrowserTweaks
+    $chrome = "HKLM:\Software\Policies\Google\Chrome"
+    $chromeExtra = [ordered]@{
+        ShoppingListEnabled                     = 0
+        UrlKeyedAnonymizedDataCollectionEnabled = 0
+        SafeBrowsingExtendedReportingEnabled    = 0
+    }
+    foreach ($k in $chromeExtra.Keys) { Set-RegValueEnsure $chrome $k $chromeExtra[$k] }
+    Write-Host "  Chrome extra policies applied." -ForegroundColor DarkGray
+
+    # 👉 Edge extras not already covered by Set-BrowserTweaks
+    $edge = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
+    $edgeExtra = [ordered]@{
+        StartupBoostEnabled                            = 0   # 👉 no pre-loading Edge at sign-in
+        ShowRecommendationsEnabled                     = 0   # 👉 recommendations / suggestions
+        PersonalizationReportingEnabled                = 0   # 👉 browsing-based ad personalisation
+        ShowMicrosoftRewards                           = 0   # 👉 Microsoft Rewards button
+        SpotlightExperiencesAndRecommendationsEnabled  = 0   # 👉 Spotlight promos
+        UserFeedbackAllowed                            = 0   # 👉 feedback / smiley button
+        EdgeFollowEnabled                              = 0   # 👉 Follow creators feature
+        DiagnosticData                                 = 0   # 👉 optional diagnostic data off
+    }
+    foreach ($k in $edgeExtra.Keys) { Set-RegValueEnsure $edge $k $edgeExtra[$k] }
+    Write-Host "  Edge extra policies applied." -ForegroundColor DarkGray
+
+    Write-Host "[+] Browser extra policies done." -ForegroundColor Green
+}
+
+# ---------------- SECTION 26B: AUTO-INSTALL BROWSER EXTENSIONS (CHROME + EDGE) ----------------
+# 👉 Uses the browsers' own policy (ExtensionInstallForcelist). It applies to EVERY profile on this PC:
+# 👉 existing profiles get the extension the next time the browser starts / reloads policy, and any profile
+# 👉 created later gets it automatically too. Users cannot remove a force-installed extension.
+function Add-ForcedBrowserExtension {
+    param([string]$PolicyKey, [string]$ExtensionId, [string]$UpdateUrl, [string]$BrowserName)
+
+    $listKey = "$PolicyKey\ExtensionInstallForcelist"
+    $entry = "$ExtensionId;$UpdateUrl"
+    try {
+        if (-not (Test-Path $listKey)) { New-Item -Path $listKey -Force -ErrorAction Stop | Out-Null }
+
+        $item = Get-Item -Path $listKey -ErrorAction Stop
+        $used = @()
+        foreach ($valueName in $item.GetValueNames()) {
+            if ([string]$item.GetValue($valueName) -like "$ExtensionId*") {
+                Write-Host "  ${BrowserName}: extension $ExtensionId is already set to auto-install." -ForegroundColor DarkGray
+                return
+            }
+            $used += $valueName
+        }
+
+        # 👉 next free numeric slot ("1", "2", ...) so entries added by other tools are never overwritten
+        $slot = 1
+        while ($used -contains [string]$slot) { $slot++ }
+
+        Set-ItemProperty -Path $listKey -Name ([string]$slot) -Value $entry -Type String -Force -ErrorAction Stop
+        Write-Host "  ${BrowserName}: extension $ExtensionId set to auto-install (policy slot $slot)." -ForegroundColor DarkGray
+    }
+    catch {
+        Write-Host "  Could not set the $BrowserName extension policy: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Install-BrowserExtensions {
+    Write-Host "`n[*] Setting up auto-install of browser extensions (Chrome + Edge)..." -ForegroundColor Cyan
+
+    Add-ForcedBrowserExtension -PolicyKey "HKLM:\SOFTWARE\Policies\Google\Chrome" -ExtensionId "memkbkegfbohokpmjmilabhmfdeboici" -UpdateUrl "https://clients2.google.com/service/update2/crx" -BrowserName "Chrome"
+    Add-ForcedBrowserExtension -PolicyKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -ExtensionId "gahgpjihjlnfaepifeipedfdnnfhlghn" -UpdateUrl "https://edge.microsoft.com/extensionwebstorebase/v1/crx" -BrowserName "Edge"
+
+    Write-Host "[+] Done. The extension installs when Chrome / Edge starts (any profile, including profiles created later)." -ForegroundColor Green
+}
+
+# 👉 Removes ONLY our extension's entry from the browser's auto-install list; other entries are left alone.
+# 👉 Once an extension is no longer in the list, the browser uninstalls it from every profile.
+function Remove-ForcedBrowserExtension {
+    param([string]$PolicyKey, [string]$ExtensionId, [string]$BrowserName)
+
+    $listKey = "$PolicyKey\ExtensionInstallForcelist"
+    if (-not (Test-Path $listKey)) {
+        Write-Host "  ${BrowserName}: no auto-install list found - nothing to remove." -ForegroundColor DarkGray
+        return
+    }
+
+    try {
+        $item = Get-Item -Path $listKey -ErrorAction Stop
+        $removed = 0
+        foreach ($valueName in $item.GetValueNames()) {
+            if ([string]$item.GetValue($valueName) -like "$ExtensionId*") {
+                Remove-ItemProperty -Path $listKey -Name $valueName -Force -ErrorAction Stop
+                $removed++
+            }
+        }
+
+        # 👉 tidy up: delete the empty list key if nothing else is left in it
+        if ((Get-Item -Path $listKey -ErrorAction SilentlyContinue).ValueCount -eq 0) {
+            Remove-Item -Path $listKey -Force -ErrorAction SilentlyContinue
+        }
+
+        if ($removed -gt 0) { Write-Host "  ${BrowserName}: extension $ExtensionId removed from auto-install." -ForegroundColor DarkGray }
+        else { Write-Host "  ${BrowserName}: extension $ExtensionId was not in the auto-install list." -ForegroundColor DarkGray }
+    }
+    catch {
+        Write-Host "  Could not update the $BrowserName extension policy: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Remove-BrowserExtensions {
+    Write-Host "`n[*] Removing the auto-installed browser extensions (Chrome + Edge)..." -ForegroundColor Cyan
+
+    Remove-ForcedBrowserExtension -PolicyKey "HKLM:\SOFTWARE\Policies\Google\Chrome" -ExtensionId "memkbkegfbohokpmjmilabhmfdeboici" -BrowserName "Chrome"
+    Remove-ForcedBrowserExtension -PolicyKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -ExtensionId "gahgpjihjlnfaepifeipedfdnnfhlghn" -BrowserName "Edge"
+
+    Write-Host "[+] Done. The browsers remove the extension from all profiles when they next start or reload policy." -ForegroundColor Green
+}
+
+# ---------------- SECTION 27: SERVICES (DISABLE WITH BACKUP + RESTORE) ----------------
+$script:ServiceBackupFile = Join-Path $env:ProgramData "MRGARGSIR\service-backup.json"
+
+# 👉 Disables each listed service and records its ORIGINAL start type (registry Start + DelayedAutostart)
+# 👉 the first time it is touched, so Restore-DisabledServices can put it back exactly.
+function Set-ServicesStartup {
+    param([hashtable]$Services)   # service name -> reason
+
+    $dir = Split-Path $script:ServiceBackupFile -Parent
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+    # 👉 load the existing backup first, so repeated runs never overwrite the real original values
+    $backup = @{}
+    if (Test-Path $script:ServiceBackupFile) {
+        try {
+            (Get-Content $script:ServiceBackupFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object {
+                $backup[$_.Name] = @{ Start = [int]$_.Value.Start; Delayed = [int]$_.Value.Delayed }
+            }
+        }
+        catch { }
+    }
+
+    foreach ($name in $Services.Keys) {
+        if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { continue }
+
+        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+        $start = (Get-ItemProperty -Path $regPath -Name Start -ErrorAction SilentlyContinue).Start
+        if ($null -eq $start -or $start -le 1 -or $start -eq 4) { continue }   # missing, boot/system driver, or already disabled
+        $delayed = (Get-ItemProperty -Path $regPath -Name DelayedAutostart -ErrorAction SilentlyContinue).DelayedAutostart
+        if ($null -eq $delayed) { $delayed = 0 }
+
+        if (-not $backup.ContainsKey($name)) { $backup[$name] = @{ Start = [int]$start; Delayed = [int]$delayed } }
+
+        & sc.exe config $name start= disabled | Out-Null
+        Stop-ServiceWithTimeout -Name $name -TimeoutSec 10
+        Write-Host "  Disabled: $name  ($($Services[$name]))" -ForegroundColor DarkGray
+    }
+
+    try { $backup | ConvertTo-Json -Depth 3 | Set-Content -Path $script:ServiceBackupFile -Encoding UTF8 -Force }
+    catch { Write-Host "  Warning: could not save the service backup file." -ForegroundColor Yellow }
+}
+
+# 👉 SAFE tier - rarely-used or security-risky services. Most are Manual/trigger-start already, so the gain is mainly smaller attack surface
+function Disable-UnneededServices {
+    Write-Host "`n[*] Disabling unneeded Windows services (backup saved)..." -ForegroundColor Cyan
+    Set-ServicesStartup @{
+        "Fax"                                      = "Fax service"
+        "WMPNetworkSvc"                            = "Windows Media Player network sharing"
+        "wisvc"                                    = "Windows Insider Service"
+        "WpcMonSvc"                                = "Parental Controls"
+        "SEMgrSvc"                                 = "Payments and NFC/secure element manager"
+        "SmsRouter"                                = "Microsoft Windows SMS router"
+        "MixedRealityOpenXRSvc"                    = "Windows Mixed Reality OpenXR"
+        "spectrum"                                 = "Windows Perception service (mixed reality)"
+        "perceptionsimulation"                     = "Perception Simulation (mixed reality)"
+        "SharedRealitySvc"                         = "Spatial Data Service (mixed reality)"
+        "TrkWks"                                   = "Distributed Link Tracking Client"
+        "Wecsvc"                                   = "Windows Event Collector"
+        "WalletService"                            = "WalletService"
+        "diagnosticshub.standardcollector.service" = "Diagnostics Hub collector"
+    }
+    Write-Host "[+] Unneeded services disabled. Restore anytime with 'Restore Services Changed By This Script'." -ForegroundColor Green
+}
+
+# 👉 OPTIONAL tier - useful to some people, so this one is unchecked by default
+# 👉 Geolocation (lfsvc) is intentionally NOT in any list: turning it off breaks auto time-zone, Maps and Weather.
+function Disable-OptionalServices {
+    Write-Host "`n[*] Disabling optional services (Xbox, Phone Link)..." -ForegroundColor Cyan
+    Write-Host "  Warning: Xbox services break Game Pass / Xbox app / Minecraft sign-in." -ForegroundColor DarkYellow
+    Set-ServicesStartup @{
+        "XblAuthManager" = "Xbox Live Auth Manager"
+        "XblGameSave"    = "Xbox Live Game Save"
+        "XboxNetApiSvc"  = "Xbox Live Networking"
+        "XboxGipSvc"     = "Xbox Accessory Management"
+        "PhoneSvc"       = "Phone Service (Phone Link)"
+    }
+    Write-Host "[+] Optional services disabled." -ForegroundColor Green
+}
+
+function Restore-DisabledServices {
+    Write-Host "`n[*] Restoring services changed by this script..." -ForegroundColor Cyan
+
+    if (-not (Test-Path $script:ServiceBackupFile)) {
+        Write-Host "  No backup file found - nothing to restore." -ForegroundColor Yellow
+        return
+    }
+
+    try { $saved = Get-Content $script:ServiceBackupFile -Raw | ConvertFrom-Json }
+    catch {
+        Write-Host "  Backup file is unreadable - nothing restored." -ForegroundColor Yellow
+        return
+    }
+
+    $restored = 0
+    foreach ($prop in $saved.PSObject.Properties) {
+        $name = $prop.Name
+        if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { continue }
+
+        $start = [int]$prop.Value.Start
+        $delayed = [int]$prop.Value.Delayed
+        $mode = $null
+        if ($start -eq 2) { $mode = if ($delayed -eq 1) { "delayed-auto" } else { "auto" } }
+        elseif ($start -eq 3) { $mode = "demand" }
+        if (-not $mode) { continue }
+
+        & sc.exe config $name start= $mode | Out-Null
+        Write-Host "  Restored: $name -> $mode" -ForegroundColor DarkGray
+        $restored++
+    }
+
+    Remove-Item $script:ServiceBackupFile -Force -ErrorAction SilentlyContinue
+    Write-Host "[+] $restored service(s) restored. Automatic ones start again after the next restart." -ForegroundColor Green
+}
+
+# ---------------- SECTION 28: POWER / PERFORMANCE (DESKTOP vs LAPTOP) ----------------
+function Test-IsLaptop {
+    $chassis = (Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue).ChassisTypes
+    if ($chassis | Where-Object { $_ -in 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 }) { return $true }
+    if (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) { return $true }
+    return $false
+}
+
+
+
+# ---------------- SECTION 29: DISM COMPONENT STORE CLEANUP (RUN AFTER UPDATES) ----------------
+function Invoke-DismComponentCleanup {
+    Write-Host "`n[*] Cleaning Windows component store (DISM)..." -ForegroundColor Cyan
+
+    if ($script:IsWin7) {
+        Write-Host "  /StartComponentCleanup is not supported on Windows 7 - skipped." -ForegroundColor Yellow
+        return
+    }
+
+    $drive = $env:SystemDrive.TrimEnd(':')
+    $before = (Get-PSDrive -Name $drive -ErrorAction SilentlyContinue).Free
+
+    Write-Host "  This can take 5-20 minutes. ResetBase means installed updates can no longer be uninstalled." -ForegroundColor DarkYellow
+    & dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  DISM exited with code $LASTEXITCODE (a pending restart can cause this - re-run after rebooting)." -ForegroundColor Yellow
+        return
+    }
+
+    $after = (Get-PSDrive -Name $drive -ErrorAction SilentlyContinue).Free
+    if ($before -and $after) {
+        $freedGB = [math]::Round((($after - $before) / 1GB), 2)
+        Write-Host "[+] Component cleanup complete. Space reclaimed: $freedGB GB" -ForegroundColor Green
+    }
+    else {
+        Write-Host "[+] Component cleanup complete." -ForegroundColor Green
+    }
+}
+
+
+# ============================================================
 # 👉 MASTER WINDOWS SETUP & CLEANUP SCRIPT
 # 👉 Developed By @MRGARGSIR
 # 👉 PART B: MASTER CHECKBOX MENU + EXECUTION ENGINE
@@ -2134,6 +2568,8 @@ function Show-MasterMenu {
         "Taskbar Tweaks (Left align, Search icon-only, Hide Task View, Widgets off)" = @{ Fn = "Set-TaskbarTweaks"; Checked = $true }
         "File Explorer Tweaks (This PC default, Show hidden items)"                  = @{ Fn = "Set-ExplorerTweaks"; Checked = $true }
         "Browser Tweaks"                                                             = @{ Fn = "Set-BrowserTweaks"; Checked = $true }
+        "Auto-Install Browser Extensions (Chrome + Edge, all profiles)"              = @{ Fn = "Install-BrowserExtensions"; Checked = $true }
+        "Remove Auto-Installed Browser Extensions (Chrome + Edge)"                   = @{ Fn = "Remove-BrowserExtensions"; Checked = $false }
         "Disable Copilot"                                                            = @{ Fn = "Disable-Copilot"; Checked = $true }
         "Disable Unnecessary Scheduled Tasks"                                        = @{ Fn = "Disable-UnnecessaryScheduledTasks"; Checked = $true }
         "Disable Telemetry + Advertising ID"                                         = @{ Fn = "Disable-TelemetryAndAdvertising"; Checked = $true }
@@ -2155,7 +2591,7 @@ function Show-MasterMenu {
         "Disable Sleep When Plugged In"                                              = @{ Fn = "Set-PowerSleepNever"; Checked = $true }
         "Turn Off Delivery Optimization + 'Get Latest Updates ASAP'"                 = @{ Fn = "Set-WindowsUpdatePreferences"; Checked = $true }
         "Disable Windows Recall"                                                     = @{ Fn = "Disable-Recall"; Checked = $true }
-        "Lock Down Per-App Privacy Permissions (location, motion, diagnostics, AI)"  = @{ Fn = "Disable-AppPrivacyPermissions"; Checked = $true }
+        "Lock Down Per-App Privacy Permissions (motion, diagnostics, AI)"  = @{ Fn = "Disable-AppPrivacyPermissions"; Checked = $true }
         "Disable Microsoft Office Telemetry and Feedback"                            = @{ Fn = "Disable-OfficeTelemetry"; Checked = $true }
         "Clean Temp Files + Windows Update Cache"                                    = @{ Fn = "Clear-TempAndUpdateCache"; Checked = $true }
         "Deep Junk Cleanup (browser cache, crash dumps, thumbnails, logs, DNS)"      = @{ Fn = "Clear-DeepJunkFiles"; Checked = $true }
@@ -2163,8 +2599,18 @@ function Show-MasterMenu {
         "Check for Multiple Antivirus (warning prompt)"                              = @{ Fn = "Test-MultipleAntivirus"; Checked = $true }
         "Enable Defender + Update Signatures"                                        = @{ Fn = "Enable-DefenderAndUpdate"; Checked = $true }
         "Disable Startup Items (AnyDesk, Bluestacks, Chrome, Spotify, etc.)"         = @{ Fn = "Disable-StartupItems"; Checked = $true }
+        "Remove Phantom / Disconnected Devices" = @{ Fn = "Remove-PhantomDevices"; Checked = $true }
+        "Disable Click to Do + AI Service Auto-Start" = @{ Fn = "Disable-ClickToDoAndAIService"; Checked = $true }
+        "Enable Taskbar 'End Task' (Win11 22H2+)" = @{ Fn = "Enable-TaskbarEndTask"; Checked = $true }
+        "Disable Sticky Keys Shortcut" = @{ Fn = "Disable-StickyKeysShortcut"; Checked = $true }
+        "Extra Browser Policies (Brave + Chrome + Edge)" = @{ Fn = "Set-BrowserExtraPolicies"; Checked = $true }
+        "Disable Unneeded Services (safe list, with backup)" = @{ Fn = "Disable-UnneededServices"; Checked = $true }
+        "Disable Optional Services (Xbox, Phone Link)" = @{ Fn = "Disable-OptionalServices"; Checked = $true }
+        "Restore Services Changed By This Script" = @{ Fn = "Restore-DisabledServices"; Checked = $false }
         "Uninstall Software (opens selection window)"                                = @{ Fn = "Show-InstalledSoftware"; Checked = $true }
         "Update All Apps (Store + Winget + Windows Update)"                          = @{ Fn = "Update-AllApps"; Checked = $true }
+        # 👉 MUST stay the LAST entry (runs after all updates). Unchecked by default - ResetBase makes installed updates permanent.
+        "DISM Component Store Cleanup (after updates, frees GBs)" = @{ Fn = "Invoke-DismComponentCleanup"; Checked = $false }
     }
 
     # 👉 ---- Build GUI ----
@@ -2273,7 +2719,7 @@ function Show-MasterMenu {
             }
 
             # 👉 Track if any taskbar/explorer/context-menu tweak ran, so we restart Explorer once at the end
-            if ($fnName -in @("Set-TaskbarTweaks", "Set-ExplorerTweaks", "Enable-ClassicContextMenu", "Enable-DarkMode")) {
+            if ($fnName -in @("Set-TaskbarTweaks", "Set-ExplorerTweaks", "Enable-ClassicContextMenu", "Enable-DarkMode", "Enable-TaskbarEndTask")) {
                 $needsExplorerRestart = $true
             }
         }
@@ -2297,11 +2743,12 @@ function Show-MasterMenu {
 Show-MasterMenu
 
 
+
 # SIG # Begin signature block
 # MIIdpAYJKoZIhvcNAQcCoIIdlTCCHZECAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDyWd1npn71a4Vd
-# +71Jmpoo6qalK04L3N081c7Plobs+qCCA0owggNGMIICLqADAgECAhBtjPBz9YE3
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDrbMPBG2sv9+v6
+# vsuYObq9qxLcjrO8p7WfsCCEx/vWg6CCA0owggNGMIICLqADAgECAhBtjPBz9YE3
 # vEvSL6JQoHDmMA0GCSqGSIb3DQEBCwUAMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQK
 # DA9NUkdBUkdTSVIgVG9vbHMxEjAQBgNVBAMMCU1SR0FSR1NJUjAeFw0yNjA4MTEw
 # OTA4MjlaFw0zMTA4MTEwOTE4MjlaMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQKDA9N
@@ -2322,19 +2769,19 @@ Show-MasterMenu
 # lW/NkDGCGbAwghmsAgEBME8wOzELMAkGA1UEBhMCSU4xGDAWBgNVBAoMD01SR0FS
 # R1NJUiBUb29sczESMBAGA1UEAwwJTVJHQVJHU0lSAhBtjPBz9YE3vEvSL6JQoHDm
 # MA0GCWCGSAFlAwQCAQUAoIG4MBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwG
-# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCvZ2tc
-# jadWKNySWjrRfwQZ5BzP6VBl494Ni6AzGNE4tTBMBgorBgEEAYI3AgEMMT4wPKA6
+# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBJ+KWu
+# WrjFcWVV1zdWypIeuGGIsvXomq4eV5MU/QdpMzBMBgorBgEEAYI3AgEMMT4wPKA6
 # gDgAVwBpAG4AZABvAHcAcwAgAFUAdABpAGwAaQB0AHkAIABiAHkAIABtAHIAZwBh
-# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQB1CEWETd9Wruv8+avUBTj3/1Cf
-# 8mUqMrXMsQFysdtESDL55TSohNr1PUVEh8SXI44T5msSsWVxGhf3cNJaEtvAXppC
-# 5HveyOVAYCuceEGO3PSEb+d9o5RCEM+w2sqey5JsjH0VOm+tX2x86PrntaMZjAQ+
-# PkWYlkfN9uSbdXXjGgxDblhdIQ1JyOr3/AdPC0asKEdvbbSkg3BGza7LimBUxG/d
-# XIl6I5cMt+WyPC9XRbUeYQWs5/0X5nnvqEhIX6Hf+1pUf3Nt4sCAADJf9W6hocGa
-# q4FlRn16n5y17tDcne8HPISzMzx7cN3kN+sUtcovN+b4F9OSPxFCz+jaB3YPoYIX
+# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQAaRHXcI4UzLhk8uo+lGm0aAQ+i
+# uJpMUmtOH0gzEE30W2TMIPUBVDdmai/WkjtY2e5YGI8X0mfI2SeWDUR5pWa/RyzB
+# v+1mPgeVD71+rVC206qAlOOUG8E/FNb4BqcJOQ2/PBudV68Mo756fcZFlfNNEGI+
+# zGfScmWBwd70hF1VbRytSKzH27z+5I7EnW0+FMdtvOyDIWjCMBJtwviMwSjiA6e2
+# IvrOK90ACdxD4cUgx4IA56qs2MuGUwJrCV3l/GA2yMqqO8wUPvcHzC9N/2Hxq0pY
+# upnwBFQ4B4egVrLxTnszKuPRZWcw8B4Cq3ANyYx1NHfIJKW2hRCH+6vvpPEEoYIX
 # dzCCF3MGCisGAQQBgjcDAwExghdjMIIXXwYJKoZIhvcNAQcCoIIXUDCCF0wCAQMx
 # DzANBglghkgBZQMEAgEFADB4BgsqhkiG9w0BCRABBKBpBGcwZQIBAQYJYIZIAYb9
-# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIGzlnYEsc1EZLZfnsbsOciwv8c6848QUbOxN
-# 5y1bMNMPAhEA225+2cqvfT8qryKfR1l5IRgPMjAyNjExMTQxNTE0NDBaoIITOjCC
+# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIFcHenbeK3hdje31M1aeyzagCRCKq7NbqUhF
+# Z602UhXKAhEAvp4+zYtIgxSB4vwIUPg4DxgPMjAyNjEyMDUxMTQzMDlaoIITOjCC
 # Bu0wggTVoAMCAQICEAhP3DNPfkVO28MPj/mSGDUwDQYJKoZIhvcNAQELBQAwaTEL
 # MAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhE
 # aWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAy
@@ -2441,20 +2888,20 @@ Show-MasterMenu
 # EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
 # IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
 # AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoIHRMBoGCSqGSIb3DQEJ
-# AzENBgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMTE0MTUxNDQwWjAr
+# AzENBgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMjA1MTE0MzA5WjAr
 # BgsqhkiG9w0BCRACDDEcMBowGDAWBBRR2avaA0lz2E9CZqykgkjms2nEOTAvBgkq
-# hkiG9w0BCQQxIgQgeYrjG9xL3EcUjnDFJQ+R5RcrKMoYeXcdkwCr0NQh9vEwNwYL
+# hkiG9w0BCQQxIgQgSg+kLKA86nwokk1GgwUONFeWP2Xt4G0UKPr9CyaOrIMwNwYL
 # KoZIhvcNAQkQAi8xKDAmMCQwIgQgLaCdp/QTH5/nLbbF5unJZWdVrwQ/HqdCzA0h
-# IOFB6/wwDQYJKoZIhvcNAQEBBQAEggIAXUg4zU8ni+/xZp6YJSyy0IBRnzGmFmjW
-# CjGW5AW9xc5XKXbpl6fFJ3XWGnewoG/UAXayOhywfv0P8kfR0Kcs0cnf45/0D7Gf
-# nTiQ8jSc3pIDpu5ROzUDv4fRprcrcPzsMvsTgPUMVlj9lKw1BEVFZZHyHwFFqskA
-# YjlPtz8sqD1mOkpF8f47yUKigkLhOisq8M2hNVWnowSF6P0Y5P+v5/jVtJh4WUBd
-# B2q2Yhq4OVzLCSId2jAGxxp/8ern64xzDolvfWQC72OOiKGsQN14dd4x1wAORQ3u
-# 6LXoPUbfzKbLwdF7uM9+vn82lHZugADYRsUinfk0d1bOb7KaKsDsE/VEPmaKlCYR
-# Y+iksLSyEi4biCIjilSO2FbL/FlfFlByJgZm1Lb50SKm1LRqQU5oeM5CjBu0OI1k
-# MXkMd7i8be4Fkon/Elqn+AIoinL9lWYvQTAeDJIalh61uAtHOKG+oEBQTVSThSVf
-# W+n8QwZUVG98HtCJt/Pw7jeU1DtPGeDN09mZzE0upb/3iTvhshaFJByF/uk6D9/5
-# gC9YELuESqCm09YUWoSPSsyxVN8SFSHBk+LwYamIpGXZdNGvHkcXjlOeK+OsQYA6
-# MT+8JaxybAZ6kOPvdre1L9KyfvCBsXLwGT0s5IZ1+VlzSQnlquCWnD9MmoSArCHf
-# bZzhCS24KWA=
+# IOFB6/wwDQYJKoZIhvcNAQEBBQAEggIANDfxsMqwcZRka/5j/erDB0NJAZdmcmby
+# YEKp+c5txHg4gn9BtrQc3zVY3o3hGNHWdVMqo1SyPxvhXJWIjMaF1zOjJ2Jo6Y+f
+# QMciOWVwyXFPALYutrMTPxjM7LmXQ0/31j3NJac7MXgPLhB5LkhSuMIohA1NgI3T
+# vNy9c8gjLNcD/zil4K1N8GOCE0jBD2wyViiMWuqvtURKtr0NeAwMFLgOM+WTvyCh
+# TPLp0aq9Js2FsfdYf0Pfa0A239glT0HEyAycwwT/J/Mo//KMW6pLsk7XOQnm6npO
+# Z51WdadXJdrOjJbqpR0l7EbSXkkTF/zVegv4ICSNWMuU/ALItSUJO7JzA+CHL8Ae
+# 4CFJnMLbyJOfntMpJUKAVsQA2UwDFYkldF7GhScVemejP6gzU7egQYUkqE083JYA
+# 0gnazc+mdfJFyxBCJPf8HwwzhjCrguKArqpdRYJzGXvju5cdkKsor9L8wJlPB7np
+# lzQ3IujxCV2+1d3cEMhMivmYOec8i5/of8nJQCt7YqDvcr5T9Lh99irKjUECZuaF
+# 6/DV00KniGLX42bhrHZXfNEbgsryqEDdmT7VXIWftZuk4dRYJ1om8fLV5Xz7jNKA
+# da+O7V6I/kOnt4eug+3YqLIjj8wQyMZkORSN95hKU6f/7nVjAlqLdZFOPb5C2CHI
+# IhDUXA3IIqk=
 # SIG # End signature block

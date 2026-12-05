@@ -55,6 +55,67 @@ $script:IsWin7 = ($OSVersion.Major -eq 6 -and $OSVersion.Minor -eq 1)          #
 $script:IsWin81OrOlder = ($OSVersion.Major -lt 10)                                # 👉 covers 7, 8, 8.1
 $script:IsWin11 = ($OSVersion.Major -eq 10 -and $OSVersion.Build -ge 22000)
 
+# 👉 Shows a form modally but auto-closes (as Cancel) after N idle seconds. Title shows a countdown;
+# 👉 any click/key inside the window resets the countdown so it never cuts you off mid-selection.
+function Show-FormWithTimeout {
+    param(
+        [System.Windows.Forms.Form]$Form,
+        [int]$TimeoutSec = 30,
+        [string]$TimeoutResult = 'Cancel'
+    )
+    $Form.TopMost = $true
+    $baseTitle = $Form.Text
+    $state = @{ Left = $TimeoutSec; TimedOut = $false }
+
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 1000
+    $timer.Add_Tick({
+        $state.Left = $state.Left - 1
+        if ($state.Left -le 0) {
+            $state.TimedOut = $true
+            $timer.Stop()
+            $Form.DialogResult = [System.Windows.Forms.DialogResult]$TimeoutResult
+            $Form.Close()
+        }
+        else { $Form.Text = "$baseTitle  (auto-skip in $($state.Left)s)" }
+    }.GetNewClosure())
+
+    $reset = { $state.Left = $TimeoutSec }.GetNewClosure()
+    $Form.Add_Click($reset); $Form.Add_KeyDown($reset)
+    foreach ($c in $Form.Controls) { $c.Add_Click($reset); $c.Add_KeyDown($reset) }
+    $Form.Add_FormClosed({ $timer.Stop(); $timer.Dispose() }.GetNewClosure())
+
+    $timer.Start()
+    $result = $Form.ShowDialog()
+    if ($state.TimedOut) { Write-Host "  No response for ${TimeoutSec}s - auto-skipped, continuing." -ForegroundColor DarkYellow }
+    return $result
+}
+
+# 👉 MessageBox replacement that closes itself. Returns 'Yes' / 'No' / 'OK' (as strings).
+function Show-TimedMessage {
+    param(
+        [string]$Message,
+        [string]$Title = "Info",
+        [ValidateSet('OK', 'YesNo')][string]$Buttons = 'OK',
+        [ValidateSet('Info', 'Question', 'Warning')][string]$Icon = 'Info',
+        [int]$TimeoutSec = 15,
+        [ValidateSet('Yes', 'No')][string]$DefaultOnTimeout = 'No'
+    )
+    $iconCode = @{ Info = 64; Question = 32; Warning = 48 }[$Icon]
+    $btnCode = if ($Buttons -eq 'YesNo') { 4 } else { 0 }
+    $flags = $btnCode + $iconCode + 4096          # 4096 = always on top
+    $note = if ($Buttons -eq 'YesNo') { "`n`n(Auto-selects '$DefaultOnTimeout' in $TimeoutSec s)" } else { "`n`n(Closes automatically in $TimeoutSec s)" }
+
+    $r = (New-Object -ComObject WScript.Shell).Popup($Message + $note, $TimeoutSec, $Title, $flags)
+    if ($r -eq 6) { return 'Yes' }
+    if ($r -eq 7) { return 'No' }
+    if ($r -eq -1) {
+        Write-Host "  No response for ${TimeoutSec}s - auto-continued." -ForegroundColor DarkYellow
+        if ($Buttons -eq 'YesNo') { return $DefaultOnTimeout }
+    }
+    return 'OK'
+}
+
 # 👉 Reusable animated rainbow footer - added to every GUI window for consistent branding
 function Add-RainbowFooter {
     param($Form)
@@ -205,19 +266,38 @@ foreach ($kw in $script:StartupTargetKeywords) {
 # 👉 Flow: 1) primary removal  2) verify  3) alternate method(s)  4) verify again
 # ============================================================
 
+# 👉 Cache: slow Appx/registry queries run ONCE per pass instead of once per target
+function Update-RemovalCache {
+    $script:AppxAll          = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)
+    $script:AppxProv         = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue)
+    $script:UninstallEntries = @(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue)
+}
+
+# 👉 Never wait forever on an external uninstaller
+function Invoke-WithTimeout {
+    param([string]$FilePath, [string]$Arguments, [int]$TimeoutSec = 30)
+    $p = Start-Process $FilePath -ArgumentList $Arguments -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+    if ($p -and -not $p.WaitForExit($TimeoutSec * 1000)) {
+        Write-Host "      timed out after ${TimeoutSec}s - skipped" -ForegroundColor DarkYellow
+        & taskkill /PID $p.Id /T /F 2>$null | Out-Null
+    }
+}
+
+
 # 👉 Verification: returns $true if ANY method-specific trace of the target is still found
 function Test-CatalogTargetPresent {
     param($Target)
+    if ($null -eq $script:AppxAll) { Update-RemovalCache }
+
     if ($Target.Appx) {
         foreach ($p in $Target.Appx) {
-            if (Get-AppxPackage -Name $p -AllUsers -ErrorAction SilentlyContinue) { return $true }
-            if (Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object DisplayName -EQ $p) { return $true }
+            if ($script:AppxAll  | Where-Object { $_.Name -eq $p }) { return $true }
+            if ($script:AppxProv | Where-Object { $_.DisplayName -eq $p }) { return $true }
         }
     }
     if ($Target.Registry) {
-        $installed = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue
         foreach ($p in $Target.Registry) {
-            if ($installed | Where-Object { $_.DisplayName -match [regex]::Escape($p) }) { return $true }
+            if ($script:UninstallEntries | Where-Object { $_.DisplayName -match [regex]::Escape($p) }) { return $true }
         }
     }
     if ($Target.Shortcut) {
@@ -264,22 +344,26 @@ function Test-CatalogTargetPresent {
 # 👉 Round 1: whichever method type the target has (Appx / Registry / Shortcut / Startup)
 function Remove-CatalogTargetPrimary {
     param($Target)
-    if ($Target.Appx) {
+        if ($Target.Appx) {
         foreach ($p in $Target.Appx) {
-            Get-AppxPackage -Name $p -AllUsers -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
-            Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object DisplayName -EQ $p | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
+            $script:AppxAll | Where-Object { $_.Name -eq $p } | ForEach-Object {
+                Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue
+            }
+            $script:AppxProv | Where-Object { $_.DisplayName -eq $p } | ForEach-Object {
+                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
+            }
         }
     }
     if ($Target.Registry) {
-        $installed = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue
+        $installed = $script:UninstallEntries
         foreach ($p in $Target.Registry) {
             foreach ($m in ($installed | Where-Object { $_.DisplayName -match [regex]::Escape($p) })) {
                 Write-Host "  Removing: $($m.DisplayName)" -ForegroundColor DarkGray
                 if ($m.UninstallString -match "msiexec") {
-                    Start-Process msiexec.exe -ArgumentList "/x $($m.PSChildName) /qn /norestart" -Wait -ErrorAction SilentlyContinue
+                    Invoke-WithTimeout msiexec.exe "/x $($m.PSChildName) /qn /norestart" 120
                 }
                 else {
-                    Start-Process cmd.exe -ArgumentList "/c $($m.UninstallString) /quiet /norestart" -Wait -ErrorAction SilentlyContinue
+                    Invoke-WithTimeout cmd.exe "/c $($m.UninstallString) /quiet /norestart" 60
                 }
             }
         }
@@ -352,24 +436,26 @@ function Remove-CatalogTargetPrimary {
 # 👉 Round 2 (only for survivors): per agreed chain Appx -> Registry -> winget, plus a startup-specific fallback
 function Remove-CatalogTargetAlternate {
     param($Target)
-    if ($Target.Appx) {
-        # 👉 Appx removal didn't stick - look for a classic uninstall entry with a matching name instead
-        $installed = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue
-        foreach ($m in ($installed | Where-Object { $_.DisplayName -match [regex]::Escape($Target.Name) })) {
+    if ($Target.Appx -and -not $Target.Registry) {
+        Write-Host "    Skip alternate (Appx not removable, likely system/protected): $($Target.Name)" -ForegroundColor DarkGray
+    }
+
+    if ($Target.Registry) {
+        foreach ($m in ($script:UninstallEntries | Where-Object { $_.DisplayName -match [regex]::Escape($Target.Name) })) {
             Write-Host "    Retry (registry): $($m.DisplayName)" -ForegroundColor Yellow
             if ($m.UninstallString -match "msiexec") {
-                Start-Process msiexec.exe -ArgumentList "/x $($m.PSChildName) /qn /norestart" -Wait -ErrorAction SilentlyContinue
+                Invoke-WithTimeout msiexec.exe "/x $($m.PSChildName) /qn /norestart" 120
             }
             else {
-                Start-Process cmd.exe -ArgumentList "/c $($m.UninstallString) /quiet /norestart" -Wait -ErrorAction SilentlyContinue
+                Invoke-WithTimeout cmd.exe "/c $($m.UninstallString) /quiet /norestart" 60
             }
         }
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "    Retry (winget): $($Target.Name)" -ForegroundColor Yellow
+            Invoke-WithTimeout winget "uninstall --name `"$($Target.Name)`" --exact --source winget --silent --accept-source-agreements --disable-interactivity" 20
+        }
     }
-    if (($Target.Appx -or $Target.Registry) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-        # 👉 Final fallback for anything with an app identity - let winget try by display name
-        Write-Host "    Retry (winget): $($Target.Name)" -ForegroundColor Yellow
-        Start-Process winget -ArgumentList "uninstall --name `"$($Target.Name)`" --silent --accept-source-agreements --disable-interactivity" -Wait -ErrorAction SilentlyContinue -WindowStyle Hidden
-    }
+    
     if ($Target.StartupKeyword) {
         # 👉 Startup items have no Appx/winget identity - kill the live process and re-sweep shortcuts instead
         Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match [regex]::Escape($Target.Name) } | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -413,6 +499,18 @@ function Invoke-CatalogRemoval {
     else {
         Write-Host "  [$Label] All remaining targets cleared on retry." -ForegroundColor Green
     }
+
+        Write-Host "  [$Label] Removing $($targets.Count) known target(s)..." -ForegroundColor DarkGray
+    Update-RemovalCache                                   # <-- ADD
+    foreach ($t in $targets) { Remove-CatalogTargetPrimary -Target $t }
+
+    Update-RemovalCache                                   # <-- ADD (fresh data before verify)
+    $survivors = $targets | Where-Object { Test-CatalogTargetPresent -Target $_ }
+    ...
+    foreach ($t in $survivors) { Remove-CatalogTargetAlternate -Target $t }
+
+    Update-RemovalCache                                   # <-- ADD
+    $stillPresent = $survivors | Where-Object { Test-CatalogTargetPresent -Target $_ }
 }
 
 
@@ -553,7 +651,34 @@ function Remove-OEMBloat {
     Invoke-CatalogRemoval -Categories @("OEM-$matchVendor") -Label "$matchVendor OEM Bloat"
     Write-Host "OEM bloat removal complete for $matchVendor." -ForegroundColor Green
 }
- 
+
+function Set-WindowsUpdatePreferences {
+    Write-Host "`n[*] Turning off Delivery Optimization and 'Get the latest updates as soon as they're available'..." -ForegroundColor Cyan
+
+    if ($script:IsWin81OrOlder) {
+        Write-Host "  Skipped - these settings are Windows 10/11 only." -ForegroundColor Yellow
+        return
+    }
+
+    # 1. Delivery Optimization: 0 = download from Microsoft only (no PC-to-PC sharing or uploading)
+    $doPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"
+    if (-not (Test-Path $doPolicy)) { New-Item -Path $doPolicy -Force | Out-Null }
+    Set-RegValueSafe $doPolicy "DODownloadMode" 0
+
+    $doConfig = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config"
+    if (-not (Test-Path $doConfig)) { New-Item -Path $doConfig -Force | Out-Null }
+    Set-RegValueSafe $doConfig "DODownloadMode" 0
+    Write-Host "  Delivery Optimization: PC-to-PC downloads turned off." -ForegroundColor DarkGray
+
+    # 2. "Get the latest updates as soon as they're available" = Off
+    $uxPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"
+    if (-not (Test-Path $uxPath)) { New-Item -Path $uxPath -Force | Out-Null }
+    Set-RegValueSafe $uxPath "IsContinuousInnovationOptedIn" 0
+    Write-Host "  'Get the latest updates as soon as they're available' turned off." -ForegroundColor DarkGray
+
+    Write-Host "[+] Windows Update preferences applied." -ForegroundColor Green
+}
+
 function Disable-Recall {
     Write-Host "`nDisabling Windows Recall..." -ForegroundColor Cyan
     $build = [System.Environment]::OSVersion.Version.Build
@@ -621,8 +746,8 @@ function Show-InstalledSoftware {
         -not $isHidden
     }
 
-    if (-not $software) { [System.Windows.Forms.MessageBox]::Show("No software found.", "Info") | Out-Null; return }
-    
+    if (-not $software) { Show-TimedMessage -Message "No software found." -Title "Info" -TimeoutSec 8 | Out-Null; return }
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Select Software to Uninstall - @MRGARGSIR"
     $form.Size = New-Object System.Drawing.Size(560, 650)
@@ -668,7 +793,7 @@ function Show-InstalledSoftware {
     $form.Controls.Add($btnCancel); $form.CancelButton = $btnCancel
 
     Add-RainbowFooter -Form $form
-    $result = $form.ShowDialog()
+    $result = Show-FormWithTimeout -Form $form -TimeoutSec 60
     if ($result -ne [System.Windows.Forms.DialogResult]::OK) { Write-Host "Uninstall cancelled by user." -ForegroundColor DarkGray; return }
 
     # 👉 Safely build the checked-names list even if CheckedItems is empty/null
@@ -676,7 +801,7 @@ function Show-InstalledSoftware {
 
     # 👉 Nothing selected - show a message box instead of silently doing nothing, then exit cleanly
     if ($checkedNames.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("No software was selected. Nothing was uninstalled.", "Info") | Out-Null
+        Show-TimedMessage -Message "No software was selected. Nothing was uninstalled." -Title "Info" -TimeoutSec 8 | Out-Null
         Write-Host "No items selected." -ForegroundColor Yellow
         return
     }
@@ -697,7 +822,7 @@ function Show-InstalledSoftware {
         }
         catch { Write-Host "  Failed: $($target.DisplayName) - $($_.Exception.Message)" -ForegroundColor Red }
     }
-    [System.Windows.Forms.MessageBox]::Show("Uninstall process finished. Check console for details.", "Done") | Out-Null
+    Show-TimedMessage -Message "Uninstall process finished. Check console for details." -Title "Done" -TimeoutSec 10 | Out-Null
 }
 
 #---------------- SECTION 2b: BROWSER TWEAKS ----------------
@@ -788,6 +913,74 @@ function Set-BrowserTweaks {
 }
 
 # ---------------- SECTION 3: STARTUP ITEMS ----------------
+# 👉 Fast startup disabler: every location is read ONCE and matched against ALL keywords in one regex
+function Invoke-FastStartupDisable {
+    $keywords = @($script:StartupTargetKeywords | Where-Object { $_ } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
+    # keywords containing ".*" are meant as real regex (e.g. intel.*graphics command center); the rest are literal text
+    $pattern = ($keywords | ForEach-Object { if ($_ -match '\.\*') { $_ } else { [regex]::Escape($_) } }) -join '|'
+    $rx = New-Object System.Text.RegularExpressions.Regex($pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $disabledValue = [byte[]](0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+    $count = 0
+
+    Write-Host "  [Startup Items] Scanning once for $($keywords.Count) unique keyword(s)..." -ForegroundColor DarkGray
+
+    # 1) Run keys - remove matching entries
+    $runPaths = @("HKCU:\Software\Microsoft\Windows\CurrentVersion\Run", "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run", "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")
+    foreach ($path in $runPaths) {
+        if (-not (Test-Path $path)) { continue }
+        foreach ($name in (Get-Item $path).Property) {
+            if ($rx.IsMatch($name)) {
+                Write-Host "  Removing startup entry: $name ($path)" -ForegroundColor DarkGray
+                Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
+                $count++
+            }
+        }
+    }
+
+    # 2) StartupApproved - only touch entries that are still ENABLED (first byte 02/06); already-disabled ones are skipped
+    $approvedBase = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+    foreach ($apath in @("$approvedBase\Run", "$approvedBase\Run32", "$approvedBase\StartupFolder")) {
+        if (-not (Test-Path $apath)) { continue }
+        $props = Get-ItemProperty -Path $apath
+        foreach ($name in (Get-Item $apath).Property) {
+            if (-not $rx.IsMatch($name)) { continue }
+            $val = $props.$name
+            if ($val -and ($val[0] -eq 0x02 -or $val[0] -eq 0x06)) {
+                Write-Host "  Disabling modern startup app: $name" -ForegroundColor DarkGray
+                Set-ItemProperty -Path $apath -Name $name -Value $disabledValue -ErrorAction SilentlyContinue
+                $count++
+            }
+        }
+    }
+
+    # 3) Startup-folder shortcuts
+    $startupFolders = @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+    foreach ($folder in $startupFolders) {
+        if (-not (Test-Path $folder)) { continue }
+        Get-ChildItem $folder -File -ErrorAction SilentlyContinue | Where-Object { $rx.IsMatch($_.BaseName) } | ForEach-Object {
+            if (Test-Path "$approvedBase\StartupFolder") {
+                Set-ItemProperty -Path "$approvedBase\StartupFolder" -Name $_.Name -Value $disabledValue -ErrorAction SilentlyContinue
+            }
+            Write-Host "  Removing startup folder shortcut: $($_.Name)" -ForegroundColor DarkGray
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            $count++
+        }
+    }
+
+    # 4) Scheduled tasks - ONE query (was 69), skipping Windows' own tasks and already-disabled ones
+    if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+        Get-ScheduledTask -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -ne 'Disabled' -and $_.TaskPath -notlike '\Microsoft\Windows\*' -and $rx.IsMatch($_.TaskName) } |
+            ForEach-Object {
+                Write-Host "  Disabling scheduled task: $($_.TaskName)" -ForegroundColor DarkGray
+                Disable-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -ErrorAction SilentlyContinue | Out-Null
+                $count++
+            }
+    }
+
+    Write-Host "  [Startup Items] $count change(s) applied." -ForegroundColor Green
+}
+
 function Disable-StartupItems {
     Write-Host "`n[*] Disabling common startup items..." -ForegroundColor Cyan
 
@@ -807,7 +1000,7 @@ function Disable-StartupItems {
 
     # 👉 ---- PASS 1: auto-disable known keyword matches - now routed through the shared
     # 👉 catalog engine (Category "Startup"): 1. remove, 2. verify, 3. retry, 4. verify again ----
-    Invoke-CatalogRemoval -Categories @("Startup") -Label "Startup Items"
+    Invoke-FastStartupDisable
     Write-Host "[+] Known startup items disabled." -ForegroundColor Green
 
     # 👉 ---- PASS 2: collect remaining startup entries (not whitelisted, not already matched) for manual GUI selection ----
@@ -892,7 +1085,7 @@ function Disable-StartupItems {
     $form.Controls.Add($btnCancel); $form.CancelButton = $btnCancel
 
     Add-RainbowFooter -Form $form
-    $result = $form.ShowDialog()
+    $result = Show-FormWithTimeout -Form $form -TimeoutSec 60
 
     if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
         $checkedNames = $checkList.CheckedItems | ForEach-Object { $_.ToString() }
@@ -1018,8 +1211,8 @@ function Test-MultipleAntivirus {
         Write-Host "  WARNING: Multiple antivirus products detected:" -ForegroundColor Red
         $names | ForEach-Object { Write-Host "    - $_" -ForegroundColor Yellow }
         $msg = "Multiple antivirus products were detected:`n`n" + ($names -join "`n") + "`n`nRunning more than one antivirus can cause conflicts and false positives.`n`nOpen 'Apps & Features' now to uninstall extras?"
-        $result = [System.Windows.Forms.MessageBox]::Show($msg, "Multiple Antivirus Detected", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
-        if ($result -eq [System.Windows.Forms.DialogResult]::Yes) { Start-Process "ms-settings:appsfeatures" }
+        $result = Show-TimedMessage -Message $msg -Title "Multiple Antivirus Detected" -Buttons YesNo -Icon Warning -TimeoutSec 30 -DefaultOnTimeout No
+        if ($result -eq 'Yes') { Start-Process "ms-settings:appsfeatures" } 
     }
     else { Write-Host "  OK - single or no antivirus detected." -ForegroundColor Green }
 }
@@ -1327,18 +1520,43 @@ function Test-OfficeActivation {
 }
 
 # ---------------- SECTION 14: TEMP + UPDATE CACHE CLEANUP ----------------
+# 👉 Deletes everything INSIDE a folder using .NET directly: no prompts, no -Recurse confusion, faster than Remove-Item
+function Clear-FolderContents {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.PSIsContainer) { [System.IO.Directory]::Delete($_.FullName, $true) }
+            else { [System.IO.File]::Delete($_.FullName) }
+        } catch { }   # locked/in-use items are skipped silently
+    }
+}
+
+# 👉 Stop a service but never wait forever
+function Stop-ServiceWithTimeout {
+    param([string]$Name, [int]$TimeoutSec = 15)
+    $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $s -or $s.Status -eq 'Stopped') { return }
+    Stop-Service -Name $Name -Force -NoWait -ErrorAction SilentlyContinue
+    try { $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($TimeoutSec)) }
+    catch { Write-Host "  $Name did not stop in ${TimeoutSec}s - continuing" -ForegroundColor DarkYellow }
+}
+
 function Clear-TempAndUpdateCache {
     Write-Host "`n[*] Cleaning temporary files and Windows Update cache..." -ForegroundColor Cyan
-    $tempPaths = @("$env:TEMP\*", "$env:WINDIR\Temp\*", "$env:WINDIR\Prefetch\*")
-    foreach ($path in $tempPaths) { Write-Host "  Clearing: $path" -ForegroundColor DarkGray; Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue }
-    $services = @("wuauserv", "bits", "cryptsvc")
-    foreach ($svc in $services) { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue }
-    Remove-Item -Path "$env:WINDIR\SoftwareDistribution\Download\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:WINDIR\System32\catroot2\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+    foreach ($folder in @($env:TEMP, "$env:WINDIR\Temp")) {
+        Write-Host "  Clearing: $folder\*" -ForegroundColor DarkGray
+        Clear-FolderContents $folder
+    }
+
+    $services = @("wuauserv", "bits")
+    foreach ($svc in $services) { Stop-ServiceWithTimeout $svc 15 }
+    Clear-FolderContents "$env:WINDIR\SoftwareDistribution\Download"
     foreach ($svc in $services) { Start-Service -Name $svc -ErrorAction SilentlyContinue }
-    # 👉 Clear-RecycleBin cmdlet isn't available on Windows 7 - use COM Shell fallback instead
+
     if (Get-Command Clear-RecycleBin -ErrorAction SilentlyContinue) {
-        Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+        Clear-RecycleBin -Force -Confirm:$false -ErrorAction SilentlyContinue
     }
     else {
         try {
@@ -1420,29 +1638,30 @@ function Clear-DeepJunkFiles {
         "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Default\Cache*",
         "$env:LOCALAPPDATA\Microsoft\Edge\User Data\Default\Code Cache*"
     )
+    # browser caches (patterns like Cache* resolve to folders)
     foreach ($path in $cachePaths) {
         Write-Host "  Clearing: $path" -ForegroundColor DarkGray
-        Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue
+        Get-Item -Path $path -Force -ErrorAction SilentlyContinue | ForEach-Object { Clear-FolderContents $_.FullName }
     }
     Get-Item "$env:APPDATA\Mozilla\Firefox\Profiles\*\cache2" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "  Clearing: $($_.FullName)" -ForegroundColor DarkGray
-        Remove-Item -Path "$($_.FullName)\*" -Recurse -Force -ErrorAction SilentlyContinue
+        Clear-FolderContents $_.FullName
     }
 
     # 👉 Windows Error Reporting queue/archive + crash dumps
-    Remove-Item -Path "$env:ProgramData\Microsoft\Windows\WER\ReportQueue\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:ProgramData\Microsoft\Windows\WER\ReportArchive\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:LOCALAPPDATA\CrashDumps\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:WINDIR\Minidump\*" -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($f in @("$env:ProgramData\Microsoft\Windows\WER\ReportQueue",
+                 "$env:ProgramData\Microsoft\Windows\WER\ReportArchive",
+                 "$env:LOCALAPPDATA\CrashDumps",
+                 "$env:WINDIR\Minidump",
+                 "$env:WINDIR\SoftwareDistribution\DeliveryOptimization")) { Clear-FolderContents $f }
+
     Remove-Item -Path "$env:WINDIR\MEMORY.DMP" -Force -ErrorAction SilentlyContinue
 
     # 👉 Thumbnail + icon cache
     Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\thumbcache_*.db" -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache_*.db" -Force -ErrorAction SilentlyContinue
 
-    # 👉 Delivery Optimization cache (peer-to-peer Windows Update cache)
-    Remove-Item -Path "$env:WINDIR\SoftwareDistribution\DeliveryOptimization\*" -Recurse -Force -ErrorAction SilentlyContinue
-
+    
     # 👉 Old CBS/setup log files
     Remove-Item -Path "$env:WINDIR\Logs\CBS\*.log" -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$env:WINDIR\Panther\*.log" -Force -ErrorAction SilentlyContinue
@@ -1455,7 +1674,7 @@ function Clear-DeepJunkFiles {
         $userTemp = Join-Path $_.FullName "AppData\Local\Temp"
         if (Test-Path $userTemp) {
             Write-Host "  Clearing: $userTemp" -ForegroundColor DarkGray
-            Remove-Item -Path "$userTemp\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Clear-FolderContents $userTemp
         }
     }
 
@@ -1639,7 +1858,7 @@ function Update-AllApps {
 
             Add-RainbowFooter -Form $form   # 👉 branded footer added to this window too
 
-            $result = $form.ShowDialog()
+            $result = Show-FormWithTimeout -Form $form -TimeoutSec 60
 
             if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
                 foreach ($item in $listView.Items) {
@@ -1660,8 +1879,8 @@ function Update-AllApps {
 
     # 👉 Windows Update (OS) stays a separate yes/no prompt - different risk profile than app updates
     if (Get-Module -ListAvailable -Name PSWindowsUpdate) {
-        $osResult = [System.Windows.Forms.MessageBox]::Show("Install available Windows Updates now?", "Windows Update", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-        if ($osResult -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $osResult = Show-TimedMessage -Message "Install available Windows Updates now?" -Title "Windows Update" -Buttons YesNo -Icon Question -TimeoutSec 30 -DefaultOnTimeout No
+        if ($osResult -eq 'Yes') {
             Write-Host "  Running Windows Update..." -ForegroundColor DarkGray
             Import-Module PSWindowsUpdate
             Get-WindowsUpdate -AcceptAll -Install -AutoReboot:$false
@@ -1763,8 +1982,8 @@ function Repair-PrintAndFontCache {
         "$env:WINDIR\System32\FNTCACHE.DAT"
     )
     foreach ($path in $fontCachePaths) {
-        Remove-Item -Path "$path\*" -Force -Recurse -ErrorAction SilentlyContinue
-        Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $path -PathType Container) { Clear-FolderContents $path }
+        elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
     }
     Write-Host "Font cache cleared." -ForegroundColor DarkGray
 
@@ -1852,7 +2071,8 @@ function Optimize-BackgroundServices {
         "dmwappushservice",      # WAP Push message routing (telemetry-adjacent)
         "WerSvc",                # Windows Error Reporting
         "RetailDemo",            # Retail Demo Service (irrelevant outside retail store displays)
-        "MapsBroker"           # Downloaded Maps Manager (if Maps app removed)
+        "MapsBroker",            # Downloaded Maps Manager (if Maps app removed)
+        "AMD External Events Utility"   # AMD External Events Utility (AMD driver helper service)
     )
 
     foreach ($svc in $servicesToDisable) {
@@ -1919,9 +2139,7 @@ function Show-MasterMenu {
         "Disable Telemetry + Advertising ID"                                         = @{ Fn = "Disable-TelemetryAndAdvertising"; Checked = $true }
         "Check Windows Activation Status"                                            = @{ Fn = "Test-WindowsActivation"; Checked = $true }
         "Check MS Office Activation Status"                                          = @{ Fn = "Test-OfficeActivation"; Checked = $true }
-        "Clean Temp Files + Windows Update Cache"                                    = @{ Fn = "Clear-TempAndUpdateCache"; Checked = $true }
         "Set Region = India, Language = English (India)"                            = @{ Fn = "Set-RegionLanguageIndia"; Checked = $true }
-        "Deep Junk Cleanup (browser cache, crash dumps, thumbnails, logs, DNS)"      = @{ Fn = "Clear-DeepJunkFiles"; Checked = $true }
         "Boost Memory (trim idle app RAM usage)"                                     = @{ Fn = "Optimize-MemoryBoost"; Checked = $true }
         "-- OPTIONAL EXTRAS BELOW --"                                                = @{ Fn = $null; Checked = $false }   # 👉 separator row, not clickable
         "Enable Classic Right-Click Context Menu"                                    = @{ Fn = "Enable-ClassicContextMenu"; Checked = $true }
@@ -1935,14 +2153,17 @@ function Show-MasterMenu {
         "Tune Search Indexer and SysMain"                                            = @{ Fn = "Set-IndexerAndSysMain"; Checked = $true }
         "Optimize Background Services + Notifications + Clipboard"                   = @{ Fn = "Optimize-BackgroundServices"; Checked = $true }
         "Disable Sleep When Plugged In"                                              = @{ Fn = "Set-PowerSleepNever"; Checked = $true }
-        "Uninstall Software (opens selection window)"                                = @{ Fn = "Show-InstalledSoftware"; Checked = $true }
-        "Remove OEM Bloat (Dell/HP/Lenovo)"                                          = @{ Fn = "Remove-OEMBloat"; Checked = $true }
+        "Turn Off Delivery Optimization + 'Get Latest Updates ASAP'"                 = @{ Fn = "Set-WindowsUpdatePreferences"; Checked = $true }
         "Disable Windows Recall"                                                     = @{ Fn = "Disable-Recall"; Checked = $true }
         "Lock Down Per-App Privacy Permissions (location, motion, diagnostics, AI)"  = @{ Fn = "Disable-AppPrivacyPermissions"; Checked = $true }
         "Disable Microsoft Office Telemetry and Feedback"                            = @{ Fn = "Disable-OfficeTelemetry"; Checked = $true }
+        "Clean Temp Files + Windows Update Cache"                                    = @{ Fn = "Clear-TempAndUpdateCache"; Checked = $true }
+        "Deep Junk Cleanup (browser cache, crash dumps, thumbnails, logs, DNS)"      = @{ Fn = "Clear-DeepJunkFiles"; Checked = $true }
+        "Remove OEM Bloat (Dell/HP/Lenovo)"                                          = @{ Fn = "Remove-OEMBloat"; Checked = $true }
         "Check for Multiple Antivirus (warning prompt)"                              = @{ Fn = "Test-MultipleAntivirus"; Checked = $true }
         "Enable Defender + Update Signatures"                                        = @{ Fn = "Enable-DefenderAndUpdate"; Checked = $true }
         "Disable Startup Items (AnyDesk, Bluestacks, Chrome, Spotify, etc.)"         = @{ Fn = "Disable-StartupItems"; Checked = $true }
+        "Uninstall Software (opens selection window)"                                = @{ Fn = "Show-InstalledSoftware"; Checked = $true }
         "Update All Apps (Store + Winget + Windows Update)"                          = @{ Fn = "Update-AllApps"; Checked = $true }
     }
 
@@ -2066,7 +2287,8 @@ function Show-MasterMenu {
     Write-Host " All selected tweaks completed." -ForegroundColor Green
     Write-Host "============================================" -ForegroundColor Green
 
-    [System.Windows.Forms.MessageBox]::Show("All selected tweaks completed. Check the console window for full details.", "Done") | Out-Null
+    #Show-TimedMessage -Message "All selected tweaks completed. Check the console window for full details." -Title "Done" -TimeoutSec 15 | Out-Null
+
 }
 
 # ============================================================
@@ -2075,12 +2297,11 @@ function Show-MasterMenu {
 Show-MasterMenu
 
 
-
 # SIG # Begin signature block
-# MIIdowYJKoZIhvcNAQcCoIIdlDCCHZACAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIdpAYJKoZIhvcNAQcCoIIdlTCCHZECAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB1zFDpYDzBgnjc
-# Q0mrUOkYwFO0zwIIVXbZ+vaoCmr7fKCCA0owggNGMIICLqADAgECAhBtjPBz9YE3
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDyWd1npn71a4Vd
+# +71Jmpoo6qalK04L3N081c7Plobs+qCCA0owggNGMIICLqADAgECAhBtjPBz9YE3
 # vEvSL6JQoHDmMA0GCSqGSIb3DQEBCwUAMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQK
 # DA9NUkdBUkdTSVIgVG9vbHMxEjAQBgNVBAMMCU1SR0FSR1NJUjAeFw0yNjA4MTEw
 # OTA4MjlaFw0zMTA4MTEwOTE4MjlaMDsxCzAJBgNVBAYTAklOMRgwFgYDVQQKDA9N
@@ -2098,142 +2319,142 @@ Show-MasterMenu
 # QI6Ng7YcZt6Bfgan+rk3jiZjLx6OSChAmkE1dob7HnGvPziEQOy0+TDPDicnmdH8
 # OWIRP9nVLKfkY5MnGFpW6erFBaMKiNN2xr2NypgB8fb3m2tMC/dXShciRnr2qv/h
 # bekXzzx/Mz8No05vsEGXGYXOHeAzwR1LOOnOE6qUpGMpVnhuRwlSf3ITnSLYKq28
-# lW/NkDGCGa8wghmrAgEBME8wOzELMAkGA1UEBhMCSU4xGDAWBgNVBAoMD01SR0FS
+# lW/NkDGCGbAwghmsAgEBME8wOzELMAkGA1UEBhMCSU4xGDAWBgNVBAoMD01SR0FS
 # R1NJUiBUb29sczESMBAGA1UEAwwJTVJHQVJHU0lSAhBtjPBz9YE3vEvSL6JQoHDm
 # MA0GCWCGSAFlAwQCAQUAoIG4MBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwG
-# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDAIGU7
-# +rPF2tpf6AXjZfqfEojCmXANtCGWTVJd/+lLzjBMBgorBgEEAYI3AgEMMT4wPKA6
+# CisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCvZ2tc
+# jadWKNySWjrRfwQZ5BzP6VBl494Ni6AzGNE4tTBMBgorBgEEAYI3AgEMMT4wPKA6
 # gDgAVwBpAG4AZABvAHcAcwAgAFUAdABpAGwAaQB0AHkAIABiAHkAIABtAHIAZwBh
-# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQA70xBg8s7TlorSbY/yD0bEYlw9
-# 6FW/Jlk/b2HI2cvwEAm+IeXbV1gamHJTrQI0V/lRYMMDgS2wiUxsjxLqijBqieGY
-# Lj+EwEJ51SZYtg1ZkPBZN/rv+MjWmerbqq8iw9PrQE85HY3iIhcQKNwq0p5tZC7L
-# oC4ks472bObYJo5DBz+I+i7yiNo0b/OoRIFqLyxWkJBxvlYyWPIiQ+NLZSgb2fe4
-# WehjSj+ExWUIdnDeTrex3+pvJHOn0i+O6nN/iaeZ1m6YAzm869oyQaZCaLi7qyN0
-# aj0DEIisnCXKU8g4mY2rgfjVqotTM3Pp7JexXE4qDIIx2WMLaDm6CMJY5x8loYIX
-# djCCF3IGCisGAQQBgjcDAwExghdiMIIXXgYJKoZIhvcNAQcCoIIXTzCCF0sCAQMx
-# DzANBglghkgBZQMEAgEFADB3BgsqhkiG9w0BCRABBKBoBGYwZAIBAQYJYIZIAYb9
-# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIFK0B7olrJB+Gg2WjSwc8U1fwBE1FL8RxKoj
-# YFFeORclAhACRBrE+uXKydVYXIZlHjjoGA8yMDI2MDkyNjA1MDgyMFqgghM6MIIG
-# 7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsFADBpMQsw
-# CQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERp
-# Z2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIw
-# MjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzELMAkGA1UE
-# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJEaWdpQ2Vy
-# dCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYgMTCCAiIw
-# DQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz/TjGMPh8
-# CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMxt9l3Dm5o
-# CG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkUxDjLJhBI
-# +qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZEeoy/0B8Z
-# m+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEOvZ3fP2Vx
-# IgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn/FnbuTeg
-# coRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolvykE1jive
-# 4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZCZVl6pNU
-# OCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW83vV8d67W
-# owuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjdzi0xlp70
-# W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9icflf55W1z
-# OEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQW
-# BBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQGfHrK4pBW
-# 9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgw
-# gZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
-# Y2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
-# bS9EaWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEyNTYyMDI1
-# Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdpY2VydC5j
+# AHIAZwBzAGkAcjANBgkqhkiG9w0BAQEFAASCAQB1CEWETd9Wruv8+avUBTj3/1Cf
+# 8mUqMrXMsQFysdtESDL55TSohNr1PUVEh8SXI44T5msSsWVxGhf3cNJaEtvAXppC
+# 5HveyOVAYCuceEGO3PSEb+d9o5RCEM+w2sqey5JsjH0VOm+tX2x86PrntaMZjAQ+
+# PkWYlkfN9uSbdXXjGgxDblhdIQ1JyOr3/AdPC0asKEdvbbSkg3BGza7LimBUxG/d
+# XIl6I5cMt+WyPC9XRbUeYQWs5/0X5nnvqEhIX6Hf+1pUf3Nt4sCAADJf9W6hocGa
+# q4FlRn16n5y17tDcne8HPISzMzx7cN3kN+sUtcovN+b4F9OSPxFCz+jaB3YPoYIX
+# dzCCF3MGCisGAQQBgjcDAwExghdjMIIXXwYJKoZIhvcNAQcCoIIXUDCCF0wCAQMx
+# DzANBglghkgBZQMEAgEFADB4BgsqhkiG9w0BCRABBKBpBGcwZQIBAQYJYIZIAYb9
+# bAcBMDEwDQYJYIZIAWUDBAIBBQAEIGzlnYEsc1EZLZfnsbsOciwv8c6848QUbOxN
+# 5y1bMNMPAhEA225+2cqvfT8qryKfR1l5IRgPMjAyNjExMTQxNTE0NDBaoIITOjCC
+# Bu0wggTVoAMCAQICEAhP3DNPfkVO28MPj/mSGDUwDQYJKoZIhvcNAQELBQAwaTEL
+# MAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhE
+# aWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAy
+# MDI1IENBMTAeFw0yNjA4MDUwMDAwMDBaFw0zNzExMDQyMzU5NTlaMGMxCzAJBgNV
+# BAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjE7MDkGA1UEAxMyRGlnaUNl
+# cnQgU0hBMjU2IFJTQTQwOTYgVGltZXN0YW1wIFJlc3BvbmRlciAyMDI2IDEwggIi
+# MA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC2e6byyf7NSvjUm0xls/04xjD4
+# fAkOkbnGQi7+Wpx81iYxfzViaxSIctuH3KSl5YEYpMuFgGsA31N2D9ATMbfZdw5u
+# aAhuWevQKhDdZIB4NnqcfpfpWQXJiQnDdAElETC+bhSEvNLGbA8DtwUpFMQ4yyYQ
+# SPqomT92osQAv6hBi47ATZS6JfVWe6XxhF4jJZ3iSAuf2Cros1czRSmWRHqMv9Af
+# GZvp8ygYElhudpQjtcPpwoOl6QrZJUyV3iINvN4cO05prGV0fkjG426xDr2d3z9l
+# cSIHkdvGPdGUrXdxfVbgOUVcp2/8ISEzwKPW++Wa+E2ujI91EZtukGWDJ/xZ27k3
+# oHKEXBRGfRTqjOU+jE3ba/5++JSE/7oNHnjs5mekExYN96LV/mxUbCKJb8pBNY4r
+# 3uD7hEmk/M81XhVgwDA7aMzYC3LZBg9WY5BMmbSay5ecmtJuXaB/0nKWmQmVZeqT
+# VDgsmzHP5MQuhAJkiWNuC9MmCg9TZHXbJ2/yLVSov9p16UDTLtT0+aa1vN71fHeu
+# 1qMLlLNB3WOB/ADCxr3S/1hxI92Z6jKgEED/btwIvbfuXkNNhg8MtDg43c4tMZae
+# 9FvqMOt/9PvmAxF9TNIsIFB8G6yb36ZJZGUL8N/pL971DyLXcK6HM5PYnH5X+eVt
+# czhCgHCVQCF6XDAlPQIDAQABo4IBlTCCAZEwDAYDVR0TAQH/BAIwADAdBgNVHQ4E
+# FgQUFMljijAu1Er7bpTz5uNAfvXszeIwHwYDVR0jBBgwFoAU729TSunkBnx6yuKQ
+# VvYv1Ensy04wDgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMI
+# MIGVBggrBgEFBQcBAQSBiDCBhTAkBggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGln
+# aWNlcnQuY29tMF0GCCsGAQUFBzAChlFodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5j
 # b20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hBMjU2MjAy
-# NUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqG
-# SIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQIENoyKqxr
-# FbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGhz45F4Wt4
-# WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfHhHv1mx9E
-# Vh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA02nXD1nY
-# LI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7KVyF5aQyW
-# P4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jhtKVnd3D0r
-# bHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvKqzpAec9e
-# tE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs0NzU/+xX
-# 7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGRsMNbXmMR
-# EUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJNt68Yfim
-# 6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yWQPT9gzCC
-# BrQwggScoAMCAQICEA3HrFcF/yGZLkBDIgw6SYYwDQYJKoZIhvcNAQELBQAwYjEL
-# MAkGA1UEBhMCVVMxFTATBgNVBAoTDERpZ2lDZXJ0IEluYzEZMBcGA1UECxMQd3d3
-# LmRpZ2ljZXJ0LmNvbTEhMB8GA1UEAxMYRGlnaUNlcnQgVHJ1c3RlZCBSb290IEc0
-# MB4XDTI1MDUwNzAwMDAwMFoXDTM4MDExNDIzNTk1OVowaTELMAkGA1UEBhMCVVMx
-# FzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVz
-# dGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMTCCAiIw
-# DQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALR4MdMKmEFyvjxGwBysddujRmh0
-# tFEXnU2tjQ2UtZmWgyxU7UNqEY81FzJsQqr5G7A6c+Gh/qm8Xi4aPCOo2N8S9SLr
-# C6Kbltqn7SWCWgzbNfiR+2fkHUiljNOqnIVD/gG3SYDEAd4dg2dDGpeZGKe+42DF
-# UF0mR/vtLa4+gKPsYfwEu7EEbkC9+0F2w4QJLVSTEG8yAR2CQWIM1iI5PHg62IVw
-# xKSpO0XaF9DPfNBKS7Zazch8NF5vp7eaZ2CVNxpqumzTCNSOxm+SAWSuIr21Qomb
-# +zzQWKhxKTVVgtmUPAW35xUUFREmDrMxSNlr/NsJyUXzdtFUUt4aS4CEeIY8y9Ia
-# aGBpPNXKFifinT7zL2gdFpBP9qh8SdLnEut/GcalNeJQ55IuwnKCgs+nrpuQNfVm
-# UB5KlCX3ZA4x5HHKS+rqBvKWxdCyQEEGcbLe1b8Aw4wJkhU1JrPsFfxW1gaou30y
-# Z46t4Y9F20HHfIY4/6vHespYMQmUiote8ladjS/nJ0+k6MvqzfpzPDOy5y6gqzti
-# T96Fv/9bH7mQyogxG9QEPHrPV6/7umw052AkyiLA6tQbZl1KhBtTasySkuJDpsZG
-# Kdlsjg4u70EwgWbVRSX1Wd4+zoFpp4Ra+MlKM2baoD6x0VR4RjSpWM8o5a6D8bpf
-# m4CLKczsG7ZrIGNTAgMBAAGjggFdMIIBWTASBgNVHRMBAf8ECDAGAQH/AgEAMB0G
-# A1UdDgQWBBTvb1NK6eQGfHrK4pBW9i/USezLTjAfBgNVHSMEGDAWgBTs1+OC0nFd
-# ZEzfLmc/57qYrhwPTzAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUH
-# AwgwdwYIKwYBBQUHAQEEazBpMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdp
-# Y2VydC5jb20wQQYIKwYBBQUHMAKGNWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNv
-# bS9EaWdpQ2VydFRydXN0ZWRSb290RzQuY3J0MEMGA1UdHwQ8MDowOKA2oDSGMmh0
-# dHA6Ly9jcmwzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRSb290RzQuY3Js
-# MCAGA1UdIAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwHATANBgkqhkiG9w0BAQsF
-# AAOCAgEAF877FoAc/gc9EXZxML2+C8i1NKZ/zdCHxYgaMH9Pw5tcBnPw6O6FTGNp
-# oV2V4wzSUGvI9NAzaoQk97frPBtIj+ZLzdp+yXdhOP4hCFATuNT+ReOPK0mCefSG
-# +tXqGpYZ3essBS3q8nL2UwM+NMvEuBd/2vmdYxDCvwzJv2sRUoKEfJ+nN57mQfQX
-# wcAEGCvRR2qKtntujB71WPYAgwPyWLKu6RnaID/B0ba2H3LUiwDRAXx1Neq9ydOa
-# l95CHfmTnM4I+ZI2rVQfjXQA1WSjjf4J2a7jLzWGNqNX+DF0SQzHU0pTi4dBwp9n
-# EC8EAqoxW6q17r0z0noDjs6+BFo+z7bKSBwZXTRNivYuve3L2oiKNqetRHdqfMTC
-# W/NmKLJ9M+MtucVGyOxiDf06VXxyKkOirv6o02OoXN4bFzK0vlNMsvhlqgF2puE6
-# FndlENSmE+9JGYxOGLS/D284NHNboDGcmWXfwXRy4kbu4QFhOm0xJuF2EZAOk5eC
-# khSxZON3rGlHqhpB/8MluDezooIs8CVnrpHMiD2wL40mm53+/j7tFaxYKIqL0Q4s
-# sd8xHZnIn/7GELH3IdvG2XlM9q7WP/UwgOkw/HQtyRN62JK4S1C8uw3PdBunvAZa
-# psiI5YKdvlarEvf8EA+8hcpSM9LHJmyrxaFtoza2zNaQ9k+5t1wwggWNMIIEdaAD
-# AgECAhAOmxiO+dAt5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYT
-# AlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2Vy
-# dC5jb20xJDAiBgNVBAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0y
-# MjA4MDEwMDAwMDBaFw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYD
-# VQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAf
-# BgNVBAMTGERpZ2lDZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEB
-# BQADggIPADCCAgoCggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4Smn
-# PVirdprNrnsbhA3EMB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6f
-# qVcWWVVyr2iTcMKyunWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O
-# 7F5OyJP4IWGbNOsFxl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZ
-# Vu7Ke13jrclPXuU15zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4F
-# fYj1gj4QkXCrVYJBMtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLm
-# qaBn3aQnvKFPObURWBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMre
-# Sx7nDmOu5tTvkpI6nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/ch
-# srIRt7t/8tWMcCxBYKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+U
-# DCEdslQpJYls5Q5SUUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xM
-# dT9j7CFfxCBRa2+xq4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUb
-# AgMBAAGjggE6MIIBNjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFd
-# ZEzfLmc/57qYrhwPTzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAO
-# BgNVHQ8BAf8EBAMCAYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRw
-# Oi8vb2NzcC5kaWdpY2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRz
-# LmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0f
-# BD4wPDA6oDigNoY0aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNz
-# dXJlZElEUm9vdENBLmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEM
-# BQADggEBAHCgv0NcVec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLt
-# pIh3bb0aFPQTSnovLbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouy
-# XtTP0UNEm0Mh65ZyoUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jS
-# TEAZNUZqaVSwuKFWjuyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAc
-# AgPLILCsWKAOQGPFmCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2
-# h5b9W9FcrBjDTZ9ztwGpn1eqXijiuZQxggN8MIIDeAIBATB9MGkxCzAJBgNVBAYT
-# AlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQg
-# VHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTEC
-# EAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUDBAIBBQCggdEwGgYJKoZIhvcNAQkD
-# MQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjA5MjYwNTA4MjBaMCsG
-# CyqGSIb3DQEJEAIMMRwwGjAYMBYEFFHZq9oDSXPYT0JmrKSCSOazacQ5MC8GCSqG
-# SIb3DQEJBDEiBCD2KkunWXJyOtHH+lhqAKzLs7eF9GcFYfcsV49rRWHzGTA3Bgsq
-# hkiG9w0BCRACLzEoMCYwJDAiBCAtoJ2n9BMfn+cttsXm6cllZ1WvBD8ep0LMDSEg
-# 4UHr/DANBgkqhkiG9w0BAQEFAASCAgCbT44QWz8yKjvsa5E4dHrUMddzhqhDaqmb
-# VuBp0MQJT4cfxPUpKo5xq7Vs12BMRz5q4qUquE6VPqIouFI+TR7jFUSUWQoEctrk
-# Fc/hGVg7Rd8YkRrRb3opy3qvCCHLbHq88oujFKbEtrKMCEIg4bK2hHXbWPJ+P55d
-# CbdAgAbjvjwop0wkN3nX91Zf+yX8sEvQ2JyMLbYXo40L5iaYtYUPqU3J8EKz45fl
-# bhoOXp+php5aFHap+W81d/URJKPOWOcE4/alIdf2nn7J30v1FtsIwEvRZKmWba2s
-# iGVyikIRsF+BzVMaLEAdmsmTN8pyx2RNQK4GfB8SXOoC2fQkD5Gno4DwCYmt+iyu
-# nDeaq26e5g78z0Lh1yGMgtFDJK3fB7xI9TIq9fuRCe88LnGRi1cCBku/GfiRH0Br
-# ebTTQV54O54xo0aWitdOssKowtICnFe8wnGFcbTnqvbVguzXWCYv8cbJw0o0Dqfg
-# u4HD5lI03lGdh3NRSv/7yo1SJjXiOhPN7TFuqZlU/snPvi598wVVPcxyI8NZ6x8i
-# Z7lJb3t1orcjh+oMLpQeaiiTenUK9nXAaMRbTZUlQYHaveCeYUUR1T2xozxRQW4H
-# jc7YIhx/5GSwhMV81EmobYagD4NKhFBesIg5V9dR5+gtkrPgsfrXZ8ECD6k6JYDS
-# d5xhy+RmtA==
+# NUNBMS5jcnQwXwYDVR0fBFgwVjBUoFKgUIZOaHR0cDovL2NybDMuZGlnaWNlcnQu
+# Y29tL0RpZ2lDZXJ0VHJ1c3RlZEc0VGltZVN0YW1waW5nUlNBNDA5NlNIQTI1NjIw
+# MjVDQTEuY3JsMCAGA1UdIAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwHATANBgkq
+# hkiG9w0BAQsFAAOCAgEAjcU6YR6dUgrfmawJgH59KECxa9Ji8sEi2g10CBDaMiqs
+# axWyW5cwlT/6ZF5sFznazqVsoC85U9dqLOYqQwst+UQQoNlDHgKRLa3xoc+OReFr
+# eFhnTXSG0Vrd2E2CZqUfm+5a+He1MJ/h+tNLuA+0Zzhn/Fo+FDYAHWZHx4R79Zsf
+# RFYe9UiXpXBDf6DkUo183Y38NYmR/XfDYf7YZ+oR9t3flbDwK+hgGMs0gNNp1w9Z
+# 2CyOyI5or/sSwomAuNQ0hWC9xoU4stD8aWsD7RkcmgVRs6vlIk3zPKQ+ylcheWkM
+# lj+CoVRlFE55pv0ZWCaFt04lwP/rdGHE9qEVQZtyRE42ox7oNgC/r+Y4bSlZ3dw9
+# K2x1xLtu6PkPKeLBFjzKigwfqm3Hm+k/+lnME8F5kPZTgiy2HLEHklpryqs6QHnP
+# XrRNeIzkAMyylnRN8P0wmirS0WkU+ywpEWFZ4QNg+9xS43tTuW9x0eXh7NDc1P/s
+# V+zWxHXKH8tFt1ncHdVzqrZaYPyYMLSn2TOXajveJW1L3joiQSPsWRGxkbDDW15j
+# ERFE4LvjnGu2O9zD1nLJSMdlYZEikl4w2w+q4IN/R+TIe0H4ngCI1moJCTbevGH4
+# punIxM1Uoi0nmX3ZK+XbRT01uowE5ViXWHng0RgsmrX/EdYUo80r3TfMlkD0/YMw
+# gga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqGSIb3DQEBCwUAMGIx
+# CzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3
+# dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRydXN0ZWQgUm9vdCBH
+# NDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkxCzAJBgNVBAYTAlVT
+# MRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1
+# c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTEwggIi
+# MA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphBcr48RsAcrHXbo0Zo
+# dLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6pvF4uGjwjqNjfEvUi
+# 6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHeHYNnQxqXmRinvuNg
+# xVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEdgkFiDNYiOTx4OtiF
+# cMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjUjsZvkgFkriK9tUKJ
+# m/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bRVFLeGkuAhHiGPMvS
+# GmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeSLsJygoLPp66bkDX1
+# ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIVNSaz7BX8VtYGqLt9
+# MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL6s36czwzsucuoKs7
+# Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2ZdSoQbU2rMkpLiQ6bG
+# RinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFUeEY0qVjPKOWug/G6
+# X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/BAgwBgEB/wIBADAd
+# BgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0jBBgwFoAU7NfjgtJx
+# XWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1UdJQQMMAoGCCsGAQUF
+# BwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGln
+# aWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5j
+# b20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8EPDA6MDigNqA0hjJo
+# dHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNy
+# bDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEwDQYJKoZIhvcNAQEL
+# BQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/T8ObXAZz8OjuhUxj
+# aaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQE7jU/kXjjytJgnn0
+# hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9rEVKChHyfpzee5kH0
+# F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y1IsA0QF8dTXqvcnT
+# mpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gxdEkMx1NKU4uHQcKf
+# ZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3ty9qIijanrUR3anzE
+# wlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcytL5TTLL4ZaoBdqbh
+# OhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEBYTptMSbhdhGQDpOX
+# gpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud/v4+7RWsWCiKi9EO
+# LLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiSuEtQvLsNz3Qbp7wG
+# WqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZPubdcMIIFjTCCBHWg
+# AwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0BAQwFADBlMQswCQYDVQQG
+# EwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNl
+# cnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVkIElEIFJvb3QgQ0EwHhcN
+# MjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQswCQYDVQQGEwJVUzEVMBMG
+# A1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSEw
+# HwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQwggIiMA0GCSqGSIb3DQEB
+# AQUAA4ICDwAwggIKAoICAQC/5pBzaN675F1KPDAiMGkz7MKnJS7JIT3yithZwuEp
+# pz1Yq3aaza57G4QNxDAf8xukOBbrVsaXbR2rsnnyyhHS5F/WBTxSD1Ifxp4VpX6+
+# n6lXFllVcq9ok3DCsrp1mWpzMpTREEQQLt+C8weE5nQ7bXHiLQwb7iDVySAdYykt
+# zuxeTsiT+CFhmzTrBcZe7FsavOvJz82sNEBfsXpm7nfISKhmV1efVFiODCu3T6cw
+# 2Vbuyntd463JT17lNecxy9qTXtyOj4DatpGYQJB5w3jHtrHEtWoYOAMQjdjUN6Qu
+# BX2I9YI+EJFwq1WCQTLX2wRzKm6RAXwhTNS8rhsDdV14Ztk6MUSaM0C/CNdaSaTC
+# 5qmgZ92kJ7yhTzm1EVgX9yRcRo9k98FpiHaYdj1ZXUJ2h4mXaXpI8OCiEhtmmnTK
+# 3kse5w5jrubU75KSOp493ADkRSWJtppEGSt+wJS00mFt6zPZxd9LBADMfRyVw4/3
+# IbKyEbe7f/LVjHAsQWCqsWMYRJUadmJ+9oCw++hkpjPRiQfhvbfmQ6QYuKZ3AeEP
+# lAwhHbJUKSWJbOUOUlFHdL4mrLZBdd56rF+NP8m800ERElvlEFDrMcXKchYiCd98
+# THU/Y+whX8QgUWtvsauGi0/C1kVfnSD8oR7FwI+isX4KJpn15GkvmB0t9dmpsh3l
+# GwIDAQABo4IBOjCCATYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQU7NfjgtJx
+# XWRM3y5nP+e6mK4cD08wHwYDVR0jBBgwFoAUReuir/SSy4IxLVGLp6chnfNtyA8w
+# DgYDVR0PAQH/BAQDAgGGMHkGCCsGAQUFBwEBBG0wazAkBggrBgEFBQcwAYYYaHR0
+# cDovL29jc3AuZGlnaWNlcnQuY29tMEMGCCsGAQUFBzAChjdodHRwOi8vY2FjZXJ0
+# cy5kaWdpY2VydC5jb20vRGlnaUNlcnRBc3N1cmVkSURSb290Q0EuY3J0MEUGA1Ud
+# HwQ+MDwwOqA4oDaGNGh0dHA6Ly9jcmwzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydEFz
+# c3VyZWRJRFJvb3RDQS5jcmwwEQYDVR0gBAowCDAGBgRVHSAAMA0GCSqGSIb3DQEB
+# DAUAA4IBAQBwoL9DXFXnOF+go3QbPbYW1/e/Vwe9mqyhhyzshV6pGrsi+IcaaVQi
+# 7aSId229GhT0E0p6Ly23OO/0/4C5+KH38nLeJLxSA8hO0Cre+i1Wz/n096wwepqL
+# sl7Uz9FDRJtDIeuWcqFItJnLnU+nBgMTdydE1Od/6Fmo8L8vC6bp8jQ87PcDx4eo
+# 0kxAGTVGamlUsLihVo7spNU96LHc/RzY9HdaXFSMb++hUD38dglohJ9vytsgjTVg
+# HAIDyyCwrFigDkBjxZgiwbJZ9VVrzyerbHbObyMt9H5xaiNrIv8SuFQtJ37YOtnw
+# toeW/VvRXKwYw02fc7cBqZ9Xql4o4rmUMYIDfDCCA3gCAQEwfTBpMQswCQYDVQQG
+# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
+# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
+# AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoIHRMBoGCSqGSIb3DQEJ
+# AzENBgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMTE0MTUxNDQwWjAr
+# BgsqhkiG9w0BCRACDDEcMBowGDAWBBRR2avaA0lz2E9CZqykgkjms2nEOTAvBgkq
+# hkiG9w0BCQQxIgQgeYrjG9xL3EcUjnDFJQ+R5RcrKMoYeXcdkwCr0NQh9vEwNwYL
+# KoZIhvcNAQkQAi8xKDAmMCQwIgQgLaCdp/QTH5/nLbbF5unJZWdVrwQ/HqdCzA0h
+# IOFB6/wwDQYJKoZIhvcNAQEBBQAEggIAXUg4zU8ni+/xZp6YJSyy0IBRnzGmFmjW
+# CjGW5AW9xc5XKXbpl6fFJ3XWGnewoG/UAXayOhywfv0P8kfR0Kcs0cnf45/0D7Gf
+# nTiQ8jSc3pIDpu5ROzUDv4fRprcrcPzsMvsTgPUMVlj9lKw1BEVFZZHyHwFFqskA
+# YjlPtz8sqD1mOkpF8f47yUKigkLhOisq8M2hNVWnowSF6P0Y5P+v5/jVtJh4WUBd
+# B2q2Yhq4OVzLCSId2jAGxxp/8ern64xzDolvfWQC72OOiKGsQN14dd4x1wAORQ3u
+# 6LXoPUbfzKbLwdF7uM9+vn82lHZugADYRsUinfk0d1bOb7KaKsDsE/VEPmaKlCYR
+# Y+iksLSyEi4biCIjilSO2FbL/FlfFlByJgZm1Lb50SKm1LRqQU5oeM5CjBu0OI1k
+# MXkMd7i8be4Fkon/Elqn+AIoinL9lWYvQTAeDJIalh61uAtHOKG+oEBQTVSThSVf
+# W+n8QwZUVG98HtCJt/Pw7jeU1DtPGeDN09mZzE0upb/3iTvhshaFJByF/uk6D9/5
+# gC9YELuESqCm09YUWoSPSsyxVN8SFSHBk+LwYamIpGXZdNGvHkcXjlOeK+OsQYA6
+# MT+8JaxybAZ6kOPvdre1L9KyfvCBsXLwGT0s5IZ1+VlzSQnlquCWnD9MmoSArCHf
+# bZzhCS24KWA=
 # SIG # End signature block
