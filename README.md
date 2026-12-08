@@ -19,7 +19,7 @@ irm https://mrgargsir.github.io/winsetup/setup.ps1 | iex
 ```
 
 ```powershell
-irm https://winsetup.mrgargsir.store/setup.ps1 | iex
+irm https://winsetup.mrgargsir.shop/setup.ps1 | iex
 ```
 
 
